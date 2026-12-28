@@ -312,7 +312,7 @@ static void collect_hardware_signals(hardware_signals_t *hw, bool cpufreq_availa
     }
     if (read_first_line("/sys/devices/system/clocksource/clocksource0/current_clocksource",
                         tmp, sizeof(tmp))) {
-        snprintf(hw->clocksource, sizeof(hw->clocksource), "%s", tmp);
+        snprintf(hw->clocksource, sizeof(hw->clocksource), "%.63s", tmp);
         if (str_contains_ci(tmp, "kvm") || str_contains_ci(tmp, "xen") ||
             str_contains_ci(tmp, "hyperv") || str_contains_ci(tmp, "vmware")) {
             hw->paravirt_clocksource = true;
@@ -395,7 +395,7 @@ static void collect_container_signals(container_signals_t *c) {
         fclose(fp);
     }
 
-    /* 3. Mount topology (/proc/self/mountinfo): lxcfs over /proc/* and overlay root */
+    /* 3. Mount topology (/proc/self/mountinfo): lxcfs over /proc/ paths and overlay root */
     fp = fopen("/proc/self/mountinfo", "r");
     if (fp) {
         char line[1024];
@@ -433,7 +433,7 @@ static void collect_container_signals(container_signals_t *c) {
 
     char tmp[128];
     if (read_first_line("/run/systemd/container", tmp, sizeof(tmp))) {
-        snprintf(c->systemd_container, sizeof(c->systemd_container), "%s", tmp);
+        snprintf(c->systemd_container, sizeof(c->systemd_container), "%.63s", tmp);
     }
 
     fp = fopen("/proc/1/cgroup", "r");
