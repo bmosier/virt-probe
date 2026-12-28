@@ -217,23 +217,43 @@ uint64_t platform_exec_syscall(void) {
 
 /* ---------------- CPU Pinning ---------------- */
 
-bool platform_pin_cpu(int core_id) {
-    if (core_id < 0) {
+bool platform_pin_cpu(int *core_id) {
+    if (!core_id) {
         return false;
     }
 #if defined(__linux__)
+    int target = *core_id;
+    if (target < 0) {
+        cpu_set_t allowed;
+        CPU_ZERO(&allowed);
+        if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+            fprintf(stderr, "warning: sched_getaffinity() failed: %s (continuing unpinned)\n",
+                    strerror(errno));
+            return false;
+        }
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (CPU_ISSET(c, &allowed)) {
+                target = c;
+                break;
+            }
+        }
+        if (target < 0) {
+            return false;
+        }
+    }
     cpu_set_t set;
     CPU_ZERO(&set);
-    CPU_SET(core_id, &set);
+    CPU_SET(target, &set);
     if (sched_setaffinity(0, sizeof(set), &set) != 0) {
         fprintf(stderr, "warning: sched_setaffinity(cpu=%d) failed: %s (continuing unpinned)\n",
-                core_id, strerror(errno));
+                target, strerror(errno));
         return false;
     }
+    *core_id = target;
     return true;
 #elif defined(__APPLE__)
     fprintf(stderr, "info: hard CPU pinning is not supported on macOS (continuing unpinned, target cpu=%d)\n",
-            core_id);
+            *core_id);
     return false;
 #else
     fprintf(stderr, "info: CPU pinning not implemented on this OS (continuing unpinned)\n");

@@ -33,7 +33,7 @@ static void print_usage(const char *prog) {
             "  --samples N    Sample count for Probe A and Probe B (default: 10000)\n"
             "  --warmup N     Warmup iterations discarded per probe (default: 2000)\n"
             "  --window S     Observation window in seconds for Probe C and D (default: 15)\n"
-            "  --cpu N        Target logical core ID for CPU affinity (default: 0)\n"
+            "  --cpu N|auto   Target logical core ID or 'auto' for first allowed core (default: 0)\n"
             "  --csv PATH     Destination path for raw per-sample CSV log (default: disabled)\n"
             "  --json PATH    Destination path for summary JSON (default: stdout)\n"
             "  --label STR    Environment descriptor tag (default: \"unlabeled\")\n"
@@ -93,12 +93,17 @@ static int parse_args(int argc, char **argv, cli_opts_t *opts) {
             }
             opts->window_sec = (uint32_t)v;
         } else if (strcmp(arg, "--cpu") == 0 && i + 1 < argc) {
-            uint64_t v = 0;
-            if (!parse_u64(argv[++i], &v) || v > 4096u) {
-                fprintf(stderr, "error: invalid --cpu value\n");
-                return -1;
+            const char *cpu_arg = argv[++i];
+            if (strcmp(cpu_arg, "auto") == 0) {
+                opts->cpu = -1;
+            } else {
+                uint64_t v = 0;
+                if (!parse_u64(cpu_arg, &v) || v > 4096u) {
+                    fprintf(stderr, "error: invalid --cpu value\n");
+                    return -1;
+                }
+                opts->cpu = (int)v;
             }
-            opts->cpu = (int)v;
         } else if (strcmp(arg, "--trial") == 0 && i + 1 < argc) {
             uint64_t v = 0;
             if (!parse_u64(argv[++i], &v) || v == 0 || v > INT_MAX) {
@@ -258,8 +263,10 @@ int main(int argc, char **argv) {
     }
 
     platform_meta_t meta;
-    platform_collect_metadata(&meta, opts.cpu, argc > 0 ? argv[0] : NULL);
-    meta.cpu_pinned_success = platform_pin_cpu(opts.cpu);
+    int pinned_cpu = opts.cpu;
+    bool pinned_ok = platform_pin_cpu(&pinned_cpu);
+    platform_collect_metadata(&meta, pinned_cpu, argc > 0 ? argv[0] : NULL);
+    meta.cpu_pinned_success = pinned_ok;
 
     char timestamp_iso[32];
     platform_utc_iso8601(timestamp_iso, sizeof(timestamp_iso));

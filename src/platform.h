@@ -38,8 +38,9 @@ bool platform_uses_cycle_fallback(void);
 /* Sleep for the requested number of milliseconds (used for calibration / Probe D). */
 void platform_sleep_ms(uint32_t ms);
 
-/* Attempt to pin calling thread to logical CPU core_id. Returns true on success. */
-bool platform_pin_cpu(int core_id);
+/* Attempt to pin calling thread to logical CPU *core_id (-1 = first allowed core).
+ * Updates *core_id to the pinned core on success. Returns true on success. */
+bool platform_pin_cpu(int *core_id);
 
 /* Initialize trap mechanism (on ARM64 tests EL0 sysreg access with SIGILL guard). */
 void platform_trap_init(platform_meta_t *meta);
