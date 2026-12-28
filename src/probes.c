@@ -7,6 +7,7 @@
 #include <string.h>
 
 #define JITTER_RING_CAPACITY 65536u
+#define PROBE_E_PAGES_PER_BURST 256u
 
 typedef struct {
     size_t sample_idx;
@@ -41,6 +42,9 @@ int run_probe_a(const probe_config_t *cfg, probe_a_result_t *out) {
     }
 
     const double inv_cpns = (cfg->cycles_per_ns > 0.0) ? (1.0 / cfg->cycles_per_ns) : 1.0;
+
+    /* Brief compute ramp to lift CPU out of deep C-states / idle P-states */
+    platform_cpu_ramp(25u);
 
     /* Warmup */
     volatile uint64_t sink = 0;
@@ -120,7 +124,7 @@ int run_probe_a(const probe_config_t *cfg, probe_a_result_t *out) {
     return rc;
 }
 
-/* ---------------- Probe B: Trap / Syscall Penalty ---------------- */
+/* ---------------- Probe B: Trap vs Non-Trap Differential & Syscall Penalty ---------------- */
 
 int run_probe_b(const probe_config_t *cfg, const probe_a_result_t *probe_a, probe_b_result_t *out) {
     if (!cfg || !probe_a || !out || cfg->samples == 0) {
@@ -133,27 +137,37 @@ int run_probe_b(const probe_config_t *cfg, const probe_a_result_t *probe_a, prob
     volatile uint64_t sink = 0;
     for (size_t i = 0; i < cfg->warmup; ++i) {
         sink ^= platform_exec_trap();
+        sink ^= platform_exec_notrap();
         sink ^= platform_exec_syscall();
     }
     (void)sink;
 
     double *trap_samples = (double *)malloc(cfg->samples * sizeof(double));
+    double *notrap_samples = (double *)malloc(cfg->samples * sizeof(double));
+    double *diff_samples = (double *)malloc(cfg->samples * sizeof(double));
     double *sys_samples = (double *)malloc(cfg->samples * sizeof(double));
     csv_record_t *trap_csv = NULL;
+    csv_record_t *notrap_csv = NULL;
     csv_record_t *sys_csv = NULL;
 
-    if (!trap_samples || !sys_samples) {
+    if (!trap_samples || !notrap_samples || !diff_samples || !sys_samples) {
         free(trap_samples);
+        free(notrap_samples);
+        free(diff_samples);
         free(sys_samples);
         return -1;
     }
     if (cfg->csv_fp) {
         trap_csv = (csv_record_t *)malloc(cfg->samples * sizeof(csv_record_t));
+        notrap_csv = (csv_record_t *)malloc(cfg->samples * sizeof(csv_record_t));
         sys_csv = (csv_record_t *)malloc(cfg->samples * sizeof(csv_record_t));
-        if (!trap_csv || !sys_csv) {
+        if (!trap_csv || !notrap_csv || !sys_csv) {
             free(trap_samples);
+            free(notrap_samples);
+            free(diff_samples);
             free(sys_samples);
             free(trap_csv);
+            free(notrap_csv);
             free(sys_csv);
             return -1;
         }
@@ -167,6 +181,16 @@ int run_probe_b(const probe_config_t *cfg, const probe_a_result_t *probe_a, prob
         double ns_trap = (double)dc_trap * inv_cpns;
         trap_samples[i] = ns_trap;
         sink ^= r_trap;
+
+        uint64_t n0 = platform_read_cycles();
+        uint64_t r_notrap = platform_exec_notrap();
+        uint64_t n1 = platform_read_cycles();
+        uint64_t dc_notrap = (n1 >= n0) ? (n1 - n0) : 0u;
+        double ns_notrap = (double)dc_notrap * inv_cpns;
+        notrap_samples[i] = ns_notrap;
+        sink ^= r_notrap;
+
+        diff_samples[i] = (ns_trap > ns_notrap) ? (ns_trap - ns_notrap) : 0.0;
 
         uint64_t s0 = platform_read_cycles();
         uint64_t r_sys = platform_exec_syscall();
@@ -184,6 +208,12 @@ int run_probe_b(const probe_config_t *cfg, const probe_a_result_t *probe_a, prob
             trap_csv[i].timestamp_mono_ns = ts;
             trap_csv[i].aux = "trap";
 
+            notrap_csv[i].sample_idx = i;
+            notrap_csv[i].delta_ns = ns_notrap;
+            notrap_csv[i].delta_cycles = dc_notrap;
+            notrap_csv[i].timestamp_mono_ns = ts;
+            notrap_csv[i].aux = "notrap";
+
             sys_csv[i].sample_idx = i;
             sys_csv[i].delta_ns = ns_sys;
             sys_csv[i].delta_cycles = dc_sys;
@@ -194,23 +224,31 @@ int run_probe_b(const probe_config_t *cfg, const probe_a_result_t *probe_a, prob
 
     int rc = 0;
     if (stats_compute(trap_samples, cfg->samples, &out->trap_ns) != 0 ||
+        stats_compute(notrap_samples, cfg->samples, &out->notrap_ns) != 0 ||
+        stats_compute(diff_samples, cfg->samples, &out->diff_ns) != 0 ||
         stats_compute(sys_samples, cfg->samples, &out->syscall_ns) != 0) {
         rc = -1;
     } else {
         double base_med = probe_a->tsc_ns.median_val > 1e-6 ? probe_a->tsc_ns.median_val : 1.0;
         double base_p99 = probe_a->tsc_ns.p99_val > 1e-6 ? probe_a->tsc_ns.p99_val : 1.0;
+        double notrap_med = out->notrap_ns.median_val > 1e-6 ? out->notrap_ns.median_val : 1.0;
         out->median_ratio = out->trap_ns.median_val / base_med;
         out->p99_ratio = out->trap_ns.p99_val / base_p99;
+        out->trap_to_notrap_ratio = out->trap_ns.median_val / notrap_med;
     }
 
     if (cfg->csv_fp) {
         write_csv_records(cfg->csv_fp, "probe_b_trap", cfg->trial_id, trap_csv, cfg->samples);
+        write_csv_records(cfg->csv_fp, "probe_b_notrap", cfg->trial_id, notrap_csv, cfg->samples);
         write_csv_records(cfg->csv_fp, "probe_b_syscall", cfg->trial_id, sys_csv, cfg->samples);
     }
 
     free(trap_samples);
+    free(notrap_samples);
+    free(diff_samples);
     free(sys_samples);
     free(trap_csv);
+    free(notrap_csv);
     free(sys_csv);
     return rc;
 }
@@ -239,11 +277,11 @@ int run_probe_c(const probe_config_t *cfg, probe_c_result_t *out) {
         }
     }
 
-    /* Short warmup */
     for (size_t i = 0; i < cfg->warmup; ++i) {
         (void)platform_read_cycles();
     }
 
+    const uint64_t steal_start = platform_read_steal_ticks();
     const uint64_t window_ns = (uint64_t)cfg->window_sec * 1000000000ULL;
     const uint64_t start_mono = platform_now_mono_raw_ns();
 
@@ -284,7 +322,6 @@ int run_probe_c(const probe_config_t *cfg, probe_c_result_t *out) {
             }
         }
 
-        /* Periodically check monotonic clock to avoid per-iteration syscall overhead */
         if ((iterations & 0x3fffULL) == 0u) {
             uint64_t now_mono = platform_now_mono_raw_ns();
             if (now_mono - start_mono >= window_ns) {
@@ -294,6 +331,8 @@ int run_probe_c(const probe_config_t *cfg, probe_c_result_t *out) {
         }
     }
 
+    uint64_t steal_end = platform_read_steal_ticks();
+    out->steal_ticks_delta = (steal_end >= steal_start) ? (steal_end - steal_start) : 0u;
     out->total_iterations = iterations;
     out->max_gap_ns = (double)max_gap_cyc * inv_cpns;
     out->worst_stall_offset_ms = (worst_stall_mono >= start_mono)
@@ -362,4 +401,61 @@ int run_probe_d(const probe_config_t *cfg, probe_d_result_t *out) {
     }
     out->max_checkpoint_drift_ppm = max_cp_ppm;
     return 0;
+}
+
+/* ---------------- Probe E: Memory / EPT Page-Fault Overhead ---------------- */
+
+int run_probe_e(const probe_config_t *cfg, probe_e_result_t *out) {
+    if (!cfg || !out) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    out->pages_per_burst = PROBE_E_PAGES_PER_BURST;
+
+    size_t bursts = cfg->samples / 20u;
+    if (bursts < 32u) {
+        bursts = 32u;
+    }
+    if (bursts > 500u) {
+        bursts = 500u;
+    }
+
+    /* Warmup */
+    for (size_t i = 0; i < 8u; ++i) {
+        (void)platform_page_fault_burst_ns(PROBE_E_PAGES_PER_BURST);
+    }
+
+    double *per_page = (double *)malloc(bursts * sizeof(double));
+    csv_record_t *csv = NULL;
+    if (!per_page) {
+        return -1;
+    }
+    if (cfg->csv_fp) {
+        csv = (csv_record_t *)malloc(bursts * sizeof(csv_record_t));
+        if (!csv) {
+            free(per_page);
+            return -1;
+        }
+    }
+
+    for (size_t i = 0; i < bursts; ++i) {
+        uint64_t ns = platform_page_fault_burst_ns(PROBE_E_PAGES_PER_BURST);
+        double pp = (double)ns / (double)PROBE_E_PAGES_PER_BURST;
+        per_page[i] = pp;
+        if (cfg->csv_fp) {
+            csv[i].sample_idx = i;
+            csv[i].delta_ns = pp;
+            csv[i].delta_cycles = (uint64_t)(pp * cfg->cycles_per_ns);
+            csv[i].timestamp_mono_ns = platform_now_mono_raw_ns();
+            csv[i].aux = "page_fault_ns";
+        }
+    }
+
+    int rc = stats_compute(per_page, bursts, &out->per_page_ns);
+    if (cfg->csv_fp) {
+        write_csv_records(cfg->csv_fp, "probe_e_page_fault", cfg->trial_id, csv, bursts);
+    }
+    free(per_page);
+    free(csv);
+    return rc;
 }

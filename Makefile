@@ -16,8 +16,8 @@ endif
 CFLAGS_PROD  := -O2 $(BASE_CFLAGS) $(OS_CFLAGS)
 CFLAGS_DEBUG := -O0 -g3 -fsanitize=address,undefined $(BASE_CFLAGS) $(OS_CFLAGS)
 
-SRCS := src/main.c src/platform.c src/probes.c src/stats.c src/sha256.c
-HDRS := src/platform.h src/probes.h src/stats.h src/sha256.h
+SRCS := src/main.c src/platform.c src/env_probes.c src/probes.c src/stats.c src/sha256.c
+HDRS := src/platform.h src/env_probes.h src/probes.h src/stats.h src/sha256.h
 
 TARGET       := timing_bench
 TARGET_DEBUG := timing_bench_debug
@@ -35,18 +35,18 @@ debug: $(TARGET_DEBUG)
 $(TARGET_DEBUG): $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS_DEBUG) $(SRCS) -o $(TARGET_DEBUG) $(LDFLAGS)
 
-# Linux-only fully static binary (ideal for running identical binary across Ubuntu/Fedora/Arch/Debian)
 static: $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS_PROD) -static $(SRCS) -o $(TARGET)_static $(LDFLAGS)
 
 test: $(TARGET)
 	$(CC) $(CFLAGS_PROD) tests/test_stats.c src/stats.c src/sha256.c -o $(TEST_BIN) $(LDFLAGS)
 	./$(TEST_BIN)
-	./$(TARGET) --samples 100 --warmup 50 --window 1 --label smoke_test --trial 1 \
+	./$(TARGET) --samples 100 --warmup 50 --window 1 --cpu auto --summary --label smoke_test --trial 1 \
 		--csv smoke_test.csv --json smoke_test.json
 	python3 -c "import json; d = json.load(open('smoke_test.json')); \
-		assert 'metadata' in d and 'probes' in d and 'experimental_heuristic' in d; \
-		print('Smoke JSON valid:', d['metadata']['architecture'], d['experimental_heuristic']['classification_hypothesis'])"
+		assert all(k in d for k in ('metadata','probes','environment_signals','detection_verdict','experimental_heuristic')); \
+		v = d['detection_verdict']; \
+		print('Smoke JSON valid:', d['metadata']['architecture'], v['classification'], 'vm=', v['vm_confidence'], 'cont=', v['container_confidence'])"
 	rm -f $(TEST_BIN) smoke_test.csv smoke_test.json
 
 clean:

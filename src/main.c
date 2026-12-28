@@ -1,3 +1,4 @@
+#include "env_probes.h"
 #include "platform.h"
 #include "probes.h"
 #include "stats.h"
@@ -20,6 +21,7 @@ typedef struct {
     uint32_t window_sec;
     int cpu;
     int trial;
+    bool print_summary;
     const char *csv_path;
     const char *json_path;
     const char *label;
@@ -28,7 +30,7 @@ typedef struct {
 static void print_usage(const char *prog) {
     fprintf(stdout,
             "Usage: %s [OPTIONS]\n\n"
-            "C11 low-level timing characterization utility (Bare Metal vs. VM / Container).\n\n"
+            "C11 multi-plane VM/container detector and timing characterization utility.\n\n"
             "Options:\n"
             "  --samples N    Sample count for Probe A and Probe B (default: 10000)\n"
             "  --warmup N     Warmup iterations discarded per probe (default: 2000)\n"
@@ -36,6 +38,7 @@ static void print_usage(const char *prog) {
             "  --cpu N|auto   Target logical core ID or 'auto' for first allowed core (default: 0)\n"
             "  --csv PATH     Destination path for raw per-sample CSV log (default: disabled)\n"
             "  --json PATH    Destination path for summary JSON (default: stdout)\n"
+            "  --summary      Print concise human-readable detection summary to stderr\n"
             "  --label STR    Environment descriptor tag (default: \"unlabeled\")\n"
             "  --trial N      Trial index for multi-run lab aggregation (default: 1)\n"
             "  --help         Show this help message and exit\n",
@@ -62,6 +65,7 @@ static int parse_args(int argc, char **argv, cli_opts_t *opts) {
     opts->window_sec = 15u;
     opts->cpu = 0;
     opts->trial = 1;
+    opts->print_summary = false;
     opts->csv_path = NULL;
     opts->json_path = NULL;
     opts->label = "unlabeled";
@@ -71,6 +75,8 @@ static int parse_args(int argc, char **argv, cli_opts_t *opts) {
         if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
             print_usage(argv[0]);
             exit(0);
+        } else if (strcmp(arg, "--summary") == 0) {
+            opts->print_summary = true;
         } else if (strcmp(arg, "--samples") == 0 && i + 1 < argc) {
             uint64_t v = 0;
             if (!parse_u64(argv[++i], &v) || v == 0 || v > 10000000u) {
@@ -175,6 +181,9 @@ static void emit_json(
     const probe_b_result_t *pb,
     const probe_c_result_t *pc,
     const probe_d_result_t *pd,
+    const probe_e_result_t *pe,
+    const env_signals_t *env,
+    const detection_verdict_t *verdict,
     const heuristic_result_t *heur
 ) {
     fprintf(fp, "{\n");
@@ -194,6 +203,7 @@ static void emit_json(
     fprintf(fp, "    \"cycle_counter_source\": "); json_write_escaped(fp, meta->cycle_counter_source); fprintf(fp, ",\n");
     fprintf(fp, "    \"cycle_counter_fallback\": %s,\n", meta->cycle_counter_fallback ? "true" : "false");
     fprintf(fp, "    \"trap_mechanism\": "); json_write_escaped(fp, meta->trap_mechanism); fprintf(fp, ",\n");
+    fprintf(fp, "    \"notrap_mechanism\": "); json_write_escaped(fp, meta->notrap_mechanism); fprintf(fp, ",\n");
     fprintf(fp, "    \"trap_sigill_encountered\": %s,\n", meta->trap_sigill_encountered ? "true" : "false");
     fprintf(fp, "    \"binary_sha256\": "); json_write_escaped(fp, meta->binary_sha256); fprintf(fp, ",\n");
     fprintf(fp, "    \"parameters\": {\n");
@@ -215,8 +225,15 @@ static void emit_json(
     write_stats_fields(fp, &pb->trap_ns, "      ");
     fprintf(fp, ",\n      \"ratio_to_baseline\": {\n");
     fprintf(fp, "        \"median_ratio\": %.4f,\n", safe_num(pb->median_ratio));
-    fprintf(fp, "        \"p99_ratio\": %.4f\n", safe_num(pb->p99_ratio));
+    fprintf(fp, "        \"p99_ratio\": %.4f,\n", safe_num(pb->p99_ratio));
+    fprintf(fp, "        \"trap_to_notrap_ratio\": %.4f\n", safe_num(pb->trap_to_notrap_ratio));
     fprintf(fp, "      },\n");
+    fprintf(fp, "      \"notrap_baseline\": {\n");
+    write_stats_fields(fp, &pb->notrap_ns, "        ");
+    fprintf(fp, "\n      },\n");
+    fprintf(fp, "      \"paired_trap_minus_notrap\": {\n");
+    write_stats_fields(fp, &pb->diff_ns, "        ");
+    fprintf(fp, "\n      },\n");
     fprintf(fp, "      \"syscall_getpid\": {\n");
     write_stats_fields(fp, &pb->syscall_ns, "        ");
     fprintf(fp, "\n      }\n");
@@ -229,7 +246,8 @@ static void emit_json(
     fprintf(fp, "      \"stall_count_gt_10us\": %" PRIu64 ",\n", pc->stall_count_gt_10us);
     fprintf(fp, "      \"stall_count_gt_100us\": %" PRIu64 ",\n", pc->stall_count_gt_100us);
     fprintf(fp, "      \"stall_count_gt_1ms\": %" PRIu64 ",\n", pc->stall_count_gt_1ms);
-    fprintf(fp, "      \"worst_stall_offset_ms\": %.3f\n", safe_num(pc->worst_stall_offset_ms));
+    fprintf(fp, "      \"worst_stall_offset_ms\": %.3f,\n", safe_num(pc->worst_stall_offset_ms));
+    fprintf(fp, "      \"steal_ticks_delta\": %" PRIu64 "\n", pc->steal_ticks_delta);
     fprintf(fp, "    },\n");
 
     fprintf(fp, "    \"probe_d_clock_divergence\": {\n");
@@ -240,13 +258,100 @@ static void emit_json(
     fprintf(fp, "      \"rt_vs_mono_drift_ppm\": %.4f,\n", safe_num(pd->rt_vs_mono_drift_ppm));
     fprintf(fp, "      \"max_checkpoint_drift_ppm\": %.4f,\n", safe_num(pd->max_checkpoint_drift_ppm));
     fprintf(fp, "      \"checkpoints\": %" PRIu32 "\n", pd->checkpoints);
+    fprintf(fp, "    },\n");
+
+    fprintf(fp, "    \"probe_e_memory_fault\": {\n");
+    fprintf(fp, "      \"pages_per_burst\": %zu,\n", pe->pages_per_burst);
+    fprintf(fp, "      \"per_page_ns\": {\n");
+    write_stats_fields(fp, &pe->per_page_ns, "        ");
+    fprintf(fp, "\n      }\n");
     fprintf(fp, "    }\n");
+    fprintf(fp, "  },\n");
+
+    fprintf(fp, "  \"environment_signals\": {\n");
+    fprintf(fp, "    \"arch\": {\n");
+    fprintf(fp, "      \"cpuid_supported\": %s,\n", env->arch.cpuid_supported ? "true" : "false");
+    fprintf(fp, "      \"hypervisor_present_bit\": %s,\n", env->arch.hypervisor_present_bit ? "true" : "false");
+    fprintf(fp, "      \"invariant_tsc\": %s,\n", env->arch.invariant_tsc ? "true" : "false");
+    fprintf(fp, "      \"hypervisor_vendor\": "); json_write_escaped(fp, env->arch.hypervisor_vendor); fprintf(fp, ",\n");
+    fprintf(fp, "      \"macos_hv_vmm_present\": %s\n", env->arch.macos_hv_vmm_present ? "true" : "false");
+    fprintf(fp, "    },\n");
+
+    fprintf(fp, "    \"hardware\": {\n");
+    fprintf(fp, "      \"sys_vendor\": "); json_write_escaped(fp, env->hw.sys_vendor); fprintf(fp, ",\n");
+    fprintf(fp, "      \"product_name\": "); json_write_escaped(fp, env->hw.product_name); fprintf(fp, ",\n");
+    fprintf(fp, "      \"bios_vendor\": "); json_write_escaped(fp, env->hw.bios_vendor); fprintf(fp, ",\n");
+    fprintf(fp, "      \"clocksource\": "); json_write_escaped(fp, env->hw.clocksource); fprintf(fp, ",\n");
+    fprintf(fp, "      \"paravirt_clocksource\": %s,\n", env->hw.paravirt_clocksource ? "true" : "false");
+    fprintf(fp, "      \"dmi_vm_match\": "); json_write_escaped(fp, env->hw.dmi_vm_match); fprintf(fp, ",\n");
+    fprintf(fp, "      \"pci_vm_match\": "); json_write_escaped(fp, env->hw.pci_vm_match); fprintf(fp, ",\n");
+    fprintf(fp, "      \"block_vm_match\": "); json_write_escaped(fp, env->hw.block_vm_match); fprintf(fp, ",\n");
+    fprintf(fp, "      \"mac_oui_match\": "); json_write_escaped(fp, env->hw.mac_oui_match); fprintf(fp, ",\n");
+    fprintf(fp, "      \"virtio_device_count\": %d,\n", env->hw.virtio_device_count);
+    fprintf(fp, "      \"thermal_zone_count\": %d,\n", env->hw.thermal_zone_count);
+    fprintf(fp, "      \"cpufreq_available\": %s\n", env->hw.cpufreq_available ? "true" : "false");
+    fprintf(fp, "    },\n");
+
+    fprintf(fp, "    \"container\": {\n");
+    fprintf(fp, "      \"namespaces_checked\": %d,\n", env->container.namespaces_checked);
+    fprintf(fp, "      \"non_init_ns_count\": %d,\n", env->container.non_init_ns_count);
+    fprintf(fp, "      \"pid_ns_non_init\": %s,\n", env->container.pid_ns_non_init ? "true" : "false");
+    fprintf(fp, "      \"user_ns_non_init\": %s,\n", env->container.user_ns_non_init ? "true" : "false");
+    fprintf(fp, "      \"uid_map_shifted\": %s,\n", env->container.uid_map_shifted ? "true" : "false");
+    fprintf(fp, "      \"uid_map_host_start\": %" PRIu64 ",\n", env->container.uid_map_host_start);
+    fprintf(fp, "      \"uid_map_length\": %" PRIu64 ",\n", env->container.uid_map_length);
+    fprintf(fp, "      \"lxcfs_proc_mounts\": %d,\n", env->container.lxcfs_proc_mounts);
+    fprintf(fp, "      \"root_is_overlay\": %s,\n", env->container.root_is_overlay ? "true" : "false");
+    fprintf(fp, "      \"has_dockerenv\": %s,\n", env->container.has_dockerenv ? "true" : "false");
+    fprintf(fp, "      \"has_containerenv\": %s,\n", env->container.has_containerenv ? "true" : "false");
+    fprintf(fp, "      \"systemd_container\": "); json_write_escaped(fp, env->container.systemd_container); fprintf(fp, ",\n");
+    fprintf(fp, "      \"cgroup_hint\": "); json_write_escaped(fp, env->container.cgroup_hint); fprintf(fp, ",\n");
+    fprintf(fp, "      \"present_cpu_count\": %d,\n", env->container.present_cpu_count);
+    fprintf(fp, "      \"affinity_cpu_count\": %d,\n", env->container.affinity_cpu_count);
+    fprintf(fp, "      \"cpuset_restricted\": %s,\n", env->container.cpuset_restricted ? "true" : "false");
+    fprintf(fp, "      \"seccomp_mode\": %d\n", env->container.seccomp_mode);
+    fprintf(fp, "    }\n");
+    fprintf(fp, "  },\n");
+
+    fprintf(fp, "  \"detection_verdict\": {\n");
+    fprintf(fp, "    \"classification\": "); json_write_escaped(fp, verdict->classification); fprintf(fp, ",\n");
+    fprintf(fp, "    \"vm_confidence\": %.4f,\n", safe_num(verdict->vm_confidence));
+    fprintf(fp, "    \"container_confidence\": %.4f,\n", safe_num(verdict->container_confidence));
+    fprintf(fp, "    \"detected_hypervisor\": "); json_write_escaped(fp, verdict->detected_hypervisor); fprintf(fp, ",\n");
+    fprintf(fp, "    \"detected_container_runtime\": "); json_write_escaped(fp, verdict->detected_container_runtime); fprintf(fp, ",\n");
+    fprintf(fp, "    \"plane_scores\": {\n");
+    fprintf(fp, "      \"timing_vm_score\": %.4f,\n", safe_num(verdict->timing_vm_score));
+    fprintf(fp, "      \"timing_trap_score\": %.4f,\n", safe_num(verdict->timing_trap_score));
+    fprintf(fp, "      \"timing_jitter_score\": %.4f,\n", safe_num(verdict->timing_jitter_score));
+    fprintf(fp, "      \"timing_drift_score\": %.4f,\n", safe_num(verdict->timing_drift_score));
+    fprintf(fp, "      \"arch_vm_score\": %.4f,\n", safe_num(verdict->arch_vm_score));
+    fprintf(fp, "      \"hardware_vm_score\": %.4f\n", safe_num(verdict->hardware_vm_score));
+    fprintf(fp, "    },\n");
+    fprintf(fp, "    \"anomalies\": [\n");
+    bool first_anom = true;
+    if (verdict->anomaly_masked_hypervisor_cpuid) {
+        fprintf(fp, "      \"masked_hypervisor_cpuid\"");
+        first_anom = false;
+    }
+    if (verdict->anomaly_spoofed_or_stripped_dmi) {
+        fprintf(fp, "%s      \"spoofed_or_stripped_dmi\"", first_anom ? "" : ",\n");
+        first_anom = false;
+    }
+    if (verdict->anomaly_hidden_container_markers) {
+        fprintf(fp, "%s      \"hidden_container_markers\"", first_anom ? "" : ",\n");
+        first_anom = false;
+    }
+    if (verdict->anomaly_noisy_host_contradiction) {
+        fprintf(fp, "%s      \"noisy_host_contradiction\"", first_anom ? "" : ",\n");
+        first_anom = false;
+    }
+    fprintf(fp, "%s    ]\n", first_anom ? "" : "\n");
     fprintf(fp, "  },\n");
 
     fprintf(fp, "  \"experimental_heuristic\": {\n");
     fprintf(fp, "    \"confidence_score\": %.4f,\n", safe_num(heur->confidence_score));
     fprintf(fp, "    \"classification_hypothesis\": "); json_write_escaped(fp, heur->classification_hypothesis); fprintf(fp, ",\n");
-    fprintf(fp, "    \"calibration_note\": \"Experimental metric. Evaluates trap ratio, scheduler jitter, and clock drift. Bare metal under heavy load or throttling may mimic virtualized platforms.\",\n");
+    fprintf(fp, "    \"calibration_note\": \"Timing-only experimental score. Use detection_verdict for full multi-plane VM and container classification.\",\n");
     fprintf(fp, "    \"signal_breakdown\": {\n");
     fprintf(fp, "      \"trap_latency_ratio_score\": %.4f,\n", safe_num(heur->trap_latency_ratio_score));
     fprintf(fp, "      \"preemption_jitter_score\": %.4f,\n", safe_num(heur->preemption_jitter_score));
@@ -256,11 +361,46 @@ static void emit_json(
     fprintf(fp, "}\n");
 }
 
+static void emit_summary_stderr(
+    const cli_opts_t *opts,
+    const probe_b_result_t *pb,
+    const probe_e_result_t *pe,
+    const env_signals_t *env,
+    const detection_verdict_t *v
+) {
+    fprintf(stderr,
+            "[%s] verdict=%s (vm=%.2f [%s], container=%.2f [%s]) | "
+            "trap=%.1fns diff=%.1fns pflt=%.1fns | "
+            "hv_bit=%d clk=%s ns=%d/%d uid_shift=%d lxcfs=%d\n",
+            opts->label,
+            v->classification,
+            v->vm_confidence,
+            v->detected_hypervisor,
+            v->container_confidence,
+            v->detected_container_runtime,
+            pb->trap_ns.median_val,
+            pb->diff_ns.median_val,
+            pe->per_page_ns.median_val,
+            env->arch.hypervisor_present_bit ? 1 : 0,
+            env->hw.clocksource,
+            env->container.non_init_ns_count,
+            env->container.namespaces_checked,
+            env->container.uid_map_shifted ? 1 : 0,
+            env->container.lxcfs_proc_mounts);
+}
+
 int main(int argc, char **argv) {
     cli_opts_t opts;
     if (parse_args(argc, argv, &opts) != 0) {
         return 1;
     }
+
+    /* Collect environment signals BEFORE pinning to 1 CPU so affinity_cpu_count reflects cpuset */
+    env_signals_t env;
+    platform_meta_t pre_meta;
+    platform_collect_metadata(&pre_meta, opts.cpu >= 0 ? opts.cpu : 0, argc > 0 ? argv[0] : NULL);
+    bool cpufreq_avail = (strcmp(pre_meta.scaling_governor, "unavailable") != 0);
+    env_collect_signals(&env, cpufreq_avail);
 
     platform_meta_t meta;
     int pinned_cpu = opts.cpu;
@@ -301,11 +441,13 @@ int main(int argc, char **argv) {
     probe_b_result_t pb;
     probe_c_result_t pc;
     probe_d_result_t pd;
+    probe_e_result_t pe;
 
     if (run_probe_a(&pcfg, &pa) != 0 ||
         run_probe_b(&pcfg, &pa, &pb) != 0 ||
         run_probe_c(&pcfg, &pc) != 0 ||
-        run_probe_d(&pcfg, &pd) != 0) {
+        run_probe_d(&pcfg, &pd) != 0 ||
+        run_probe_e(&pcfg, &pe) != 0) {
         fprintf(stderr, "error: probe execution failed\n");
         if (csv_fp) {
             fclose(csv_fp);
@@ -330,6 +472,33 @@ int main(int argc, char **argv) {
         pd.max_checkpoint_drift_ppm
     );
 
+    detection_inputs_t din;
+    memset(&din, 0, sizeof(din));
+    din.trap_median_ns = pb.trap_ns.median_val;
+    din.trap_minus_notrap_ns = pb.diff_ns.median_val;
+    din.trap_median_ratio = pb.median_ratio;
+    din.trap_to_notrap_ratio = pb.trap_to_notrap_ratio;
+    din.observation_window_sec = pc.observation_window_sec;
+    din.stall_count_gt_100us = pc.stall_count_gt_100us;
+    din.stall_count_gt_1ms = pc.stall_count_gt_1ms;
+    din.max_gap_ns = pc.max_gap_ns;
+    din.steal_ticks_delta = pc.steal_ticks_delta;
+    din.rt_vs_mono_drift_ppm = pd.rt_vs_mono_drift_ppm;
+    din.max_checkpoint_drift_ppm = pd.max_checkpoint_drift_ppm;
+    din.page_fault_median_ns = pe.per_page_ns.median_val;
+#if defined(__x86_64__)
+    din.is_x86_64 = true;
+#else
+    din.is_x86_64 = false;
+#endif
+    din.env = &env;
+
+    detection_verdict_t verdict = detection_evaluate(&din);
+
+    if (opts.print_summary) {
+        emit_summary_stderr(&opts, &pb, &pe, &env, &verdict);
+    }
+
     FILE *json_fp = stdout;
     if (opts.json_path) {
         json_fp = fopen(opts.json_path, "w");
@@ -340,7 +509,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    emit_json(json_fp, &opts, &meta, timestamp_iso, &pa, &pb, &pc, &pd, &heur);
+    emit_json(json_fp, &opts, &meta, timestamp_iso, &pa, &pb, &pc, &pd, &pe, &env, &verdict, &heur);
 
     if (opts.json_path) {
         fclose(json_fp);

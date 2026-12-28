@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 
 #if defined(__linux__)
@@ -27,7 +28,7 @@
 #include <unistd.h>
 #endif
 
-/* ---------------- Clocks & Sleep ---------------- */
+/* ---------------- Clocks, Sleep & CPU Ramp ---------------- */
 
 uint64_t platform_now_mono_raw_ns(void) {
     struct timespec ts;
@@ -55,6 +56,28 @@ void platform_sleep_ms(uint32_t ms) {
     while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
         req = rem;
     }
+}
+
+void platform_cpu_ramp(uint32_t ms) {
+    if (ms == 0) {
+        return;
+    }
+    uint64_t start = platform_now_mono_raw_ns();
+    uint64_t target = (uint64_t)ms * 1000000ULL;
+    volatile uint64_t acc = 0x9e3779b97f4a7c15ULL;
+    uint64_t iters = 0;
+    while (1) {
+        for (int i = 0; i < 4096; ++i) {
+            acc = (acc * 6364136223846793005ULL) + 1442695040888963407ULL;
+        }
+        ++iters;
+        if ((iters & 0x0fu) == 0u) {
+            if (platform_now_mono_raw_ns() - start >= target) {
+                break;
+            }
+        }
+    }
+    (void)acc;
 }
 
 /* ---------------- Architecture Cycle Counter ---------------- */
@@ -94,7 +117,7 @@ uint64_t platform_read_cycles(void) {
 #endif
 }
 
-/* ---------------- Trap Operation (x86_64 cpuid / ARM64 SIGILL-guarded sysreg) ---------------- */
+/* ---------------- Trap & Non-Trap Instructions ---------------- */
 
 #if defined(__aarch64__)
 typedef enum {
@@ -153,7 +176,9 @@ void platform_trap_init(platform_meta_t *meta) {
     meta->trap_sigill_encountered = false;
 #if defined(__x86_64__)
     snprintf(meta->trap_mechanism, sizeof(meta->trap_mechanism), "x86_64_cpuid_leaf0");
+    snprintf(meta->notrap_mechanism, sizeof(meta->notrap_mechanism), "x86_64_mfence");
 #elif defined(__aarch64__)
+    snprintf(meta->notrap_mechanism, sizeof(meta->notrap_mechanism), "aarch64_dsb_sy");
     uint64_t probe_val = 0;
     if (arm64_try_reg(ARM64_TRAP_MIDR_EL1, &probe_val)) {
         g_arm64_trap_mode = ARM64_TRAP_MIDR_EL1;
@@ -173,6 +198,7 @@ void platform_trap_init(platform_meta_t *meta) {
     }
 #else
     snprintf(meta->trap_mechanism, sizeof(meta->trap_mechanism), "generic_syscall_fallback");
+    snprintf(meta->notrap_mechanism, sizeof(meta->notrap_mechanism), "generic_noop");
 #endif
 }
 
@@ -204,14 +230,140 @@ uint64_t platform_exec_trap(void) {
 #endif
 }
 
+uint64_t platform_exec_notrap(void) {
+#if defined(__x86_64__)
+    __asm__ __volatile__("mfence" ::: "memory");
+    return 1u;
+#elif defined(__aarch64__)
+    __asm__ __volatile__("dsb sy\n\tisb" ::: "memory");
+    return 1u;
+#else
+    return 1u;
+#endif
+}
+
 uint64_t platform_exec_syscall(void) {
 #if defined(__linux__)
     return (uint64_t)syscall(SYS_getpid);
 #elif defined(__APPLE__)
-    /* macOS libSystem does not cache getpid() in userspace since 10.12; invokes direct XNU trap. */
+    /* macOS libSystem invokes direct XNU trap for getpid() since 10.12. */
     return (uint64_t)getpid();
 #else
     return (uint64_t)getpid();
+#endif
+}
+
+/* ---------------- Memory / EPT Page-Fault Burst ---------------- */
+
+uint64_t platform_page_fault_burst_ns(size_t pages) {
+    if (pages == 0) {
+        return 0;
+    }
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t page_sz = (ps > 0) ? (size_t)ps : 4096u;
+    size_t total = pages * page_sz;
+
+    uint64_t t0 = platform_now_mono_raw_ns();
+    void *mem = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) {
+        return 0;
+    }
+    volatile uint8_t *p = (volatile uint8_t *)mem;
+    for (size_t i = 0; i < pages; ++i) {
+        p[i * page_sz] = (uint8_t)(i & 0xffu);
+    }
+    munmap(mem, total);
+    uint64_t t1 = platform_now_mono_raw_ns();
+    return (t1 >= t0) ? (t1 - t0) : 0u;
+}
+
+uint64_t platform_read_steal_ticks(void) {
+#if defined(__linux__)
+    FILE *fp = fopen("/proc/stat", "r");
+    if (!fp) {
+        return 0;
+    }
+    char line[512];
+    uint64_t steal = 0;
+    if (fgets(line, sizeof(line), fp) && strncmp(line, "cpu ", 4) == 0) {
+        unsigned long long u = 0, n = 0, s = 0, id = 0, io = 0, irq = 0, sirq = 0, st = 0;
+        if (sscanf(line + 4, "%llu %llu %llu %llu %llu %llu %llu %llu",
+                   &u, &n, &s, &id, &io, &irq, &sirq, &st) == 8) {
+            steal = (uint64_t)st;
+        }
+    }
+    fclose(fp);
+    return steal;
+#else
+    return 0;
+#endif
+}
+
+/* ---------------- Architectural Virtualization Info ---------------- */
+
+#if defined(__x86_64__)
+static void x86_cpuid(uint32_t leaf, uint32_t subleaf,
+                      uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx) {
+    __asm__ __volatile__(
+        "cpuid"
+        : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+        : "a"(leaf), "c"(subleaf)
+        : "memory"
+    );
+}
+#endif
+
+void platform_query_arch_info(platform_arch_info_t *out) {
+    memset(out, 0, sizeof(*out));
+    snprintf(out->hypervisor_vendor, sizeof(out->hypervisor_vendor), "none");
+
+#if defined(__x86_64__)
+    out->cpuid_supported = true;
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+
+    /* Leaf 1: ECX bit 31 = Hypervisor Present */
+    x86_cpuid(1u, 0u, &eax, &ebx, &ecx, &edx);
+    out->hypervisor_present_bit = ((ecx >> 31u) & 1u) != 0u;
+
+    /* Extended leaf 0x80000007: EDX bit 8 = Invariant TSC */
+    x86_cpuid(0x80000000u, 0u, &eax, &ebx, &ecx, &edx);
+    if (eax >= 0x80000007u) {
+        x86_cpuid(0x80000007u, 0u, &eax, &ebx, &ecx, &edx);
+        out->invariant_tsc = ((edx >> 8u) & 1u) != 0u;
+    }
+
+    /* Hypervisor leaf 0x40000000: 12-byte vendor signature (EBX, ECX, EDX) */
+    if (out->hypervisor_present_bit) {
+        x86_cpuid(0x40000000u, 0u, &eax, &ebx, &ecx, &edx);
+        char sig[13];
+        memcpy(sig + 0, &ebx, 4);
+        memcpy(sig + 4, &ecx, 4);
+        memcpy(sig + 8, &edx, 4);
+        sig[12] = '\0';
+        /* Sanitize non-printable bytes */
+        int printable = 0;
+        for (int i = 0; i < 12; ++i) {
+            if (sig[i] >= 32 && sig[i] <= 126) {
+                ++printable;
+            } else if (sig[i] != '\0') {
+                sig[i] = '?';
+            }
+        }
+        if (printable > 0) {
+            snprintf(out->hypervisor_vendor, sizeof(out->hypervisor_vendor), "%s", sig);
+        }
+    }
+#endif
+
+#if defined(__APPLE__)
+    int hv = 0;
+    size_t sz = sizeof(hv);
+    if (sysctlbyname("kern.hv_vmm_present", &hv, &sz, NULL, 0) == 0) {
+        out->macos_hv_vmm_present = (hv != 0);
+        if (out->macos_hv_vmm_present && strcmp(out->hypervisor_vendor, "none") == 0) {
+            snprintf(out->hypervisor_vendor, sizeof(out->hypervisor_vendor), "AppleHV");
+        }
+    }
 #endif
 }
 

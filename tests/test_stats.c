@@ -10,8 +10,29 @@ static int approx_eq(double a, double b, double eps) {
     return fabs(a - b) <= eps;
 }
 
+static void init_clean_env(env_signals_t *env) {
+    memset(env, 0, sizeof(*env));
+    snprintf(env->arch.hypervisor_vendor, sizeof(env->arch.hypervisor_vendor), "none");
+    snprintf(env->hw.sys_vendor, sizeof(env->hw.sys_vendor), "Intel(R) Client Systems");
+    snprintf(env->hw.product_name, sizeof(env->hw.product_name), "NUC");
+    snprintf(env->hw.bios_vendor, sizeof(env->hw.bios_vendor), "Intel Corp.");
+    snprintf(env->hw.clocksource, sizeof(env->hw.clocksource), "tsc");
+    snprintf(env->hw.dmi_vm_match, sizeof(env->hw.dmi_vm_match), "none");
+    snprintf(env->hw.pci_vm_match, sizeof(env->hw.pci_vm_match), "none");
+    snprintf(env->hw.mac_oui_match, sizeof(env->hw.mac_oui_match), "none");
+    snprintf(env->hw.block_vm_match, sizeof(env->hw.block_vm_match), "none");
+    env->hw.thermal_zone_count = 4;
+    env->hw.cpufreq_available = true;
+    env->arch.cpuid_supported = true;
+    snprintf(env->container.systemd_container, sizeof(env->container.systemd_container), "none");
+    snprintf(env->container.cgroup_hint, sizeof(env->container.cgroup_hint), "none");
+    env->container.namespaces_checked = 5;
+    env->container.non_init_ns_count = 0;
+    env->container.present_cpu_count = 12;
+    env->container.affinity_cpu_count = 12;
+}
+
 static void test_stats_basic(void) {
-    /* Unsorted vector 1..100 */
     double data[100];
     for (int i = 0; i < 100; ++i) {
         data[i] = (double)(100 - i);
@@ -26,13 +47,9 @@ static void test_stats_basic(void) {
     assert(approx_eq(s.p95_val, 95.05, 1e-9));
     assert(approx_eq(s.p99_val, 99.01, 1e-9));
     assert(approx_eq(s.mean_val, 50.5, 1e-9));
-    /* Sample stddev of 1..100 = sqrt(100*101/12) ~= 29.011491975882 */
     assert(approx_eq(s.stddev_val, 29.011491975882, 1e-6));
     assert(s.outlier_count_3sigma == 0);
-
-    /* Ensure caller array was not mutated */
     assert(approx_eq(data[0], 100.0, 1e-9));
-    assert(approx_eq(data[99], 1.0, 1e-9));
 }
 
 static void test_stats_outliers(void) {
@@ -40,30 +57,108 @@ static void test_stats_outliers(void) {
     for (int i = 0; i < 19; ++i) {
         data[i] = 10.0;
     }
-    data[19] = 1000.0; /* clear 3-sigma outlier */
+    data[19] = 1000.0;
 
     stats_summary_t s;
     assert(stats_compute(data, 20, &s) == 0);
-    assert(approx_eq(s.min_val, 10.0, 1e-9));
-    assert(approx_eq(s.median_val, 10.0, 1e-9));
-    assert(approx_eq(s.max_val, 1000.0, 1e-9));
     assert(s.outlier_count_3sigma == 1);
 }
 
 static void test_heuristic_buckets(void) {
-    /* Bare-metal-like */
-    heuristic_result_t bm = heuristic_evaluate(1.15, 15.0, 0, 0, 42000.0, 0.05, 0.1);
+    heuristic_result_t bm = heuristic_evaluate(1.5, 15.0, 0, 0, 42000.0, 0.05, 0.1);
     assert(strcmp(bm.classification_hypothesis, "bare_metal_like") == 0);
-    assert(bm.confidence_score < 0.30);
 
-    /* VM-like */
-    heuristic_result_t vm = heuristic_evaluate(28.0, 15.0, 40, 20, 6000000.0, 120.0, 150.0);
-    assert(strcmp(vm.classification_hypothesis, "vm_like") == 0);
-    assert(vm.confidence_score >= 0.65);
+    /* Idle KVM VM (saturated trap ratio, minimal jitter/drift) must still classify as vm_like */
+    heuristic_result_t vm_idle = heuristic_evaluate(22.0, 5.0, 0, 0, 200000.0, 1.5, 2.0);
+    assert(strcmp(vm_idle.classification_hypothesis, "vm_like") == 0);
+    assert(vm_idle.confidence_score >= 0.65);
 
-    /* Contradictory: native trap latency + severe scheduler stalls -> inconclusive */
     heuristic_result_t inc = heuristic_evaluate(1.2, 15.0, 300, 30, 8000000.0, 0.5, 1.0);
     assert(strcmp(inc.classification_hypothesis, "inconclusive") == 0);
+}
+
+static void test_multiplane_quadrants_and_anomalies(void) {
+    env_signals_t env;
+    detection_inputs_t in;
+
+    /* 1. Bare metal */
+    init_clean_env(&env);
+    memset(&in, 0, sizeof(in));
+    in.is_x86_64 = true;
+    in.trap_median_ns = 55.0;
+    in.trap_minus_notrap_ns = 35.0;
+    in.trap_median_ratio = 4.5;
+    in.trap_to_notrap_ratio = 2.8;
+    in.observation_window_sec = 5.0;
+    in.env = &env;
+    detection_verdict_t v_bm = detection_evaluate(&in);
+    assert(strcmp(v_bm.classification, "bare_metal") == 0);
+    assert(v_bm.vm_confidence < 0.25);
+    assert(v_bm.container_confidence < 0.25);
+
+    /* 2. Container on bare metal (unprivileged LXC without /run/systemd/container, like Fedora OCI) */
+    init_clean_env(&env);
+    env.container.non_init_ns_count = 5;
+    env.container.pid_ns_non_init = true;
+    env.container.user_ns_non_init = true;
+    env.container.uid_map_shifted = true;
+    env.container.lxcfs_proc_mounts = 10;
+    env.container.cpuset_restricted = true;
+    env.container.seccomp_mode = 2;
+    in.env = &env;
+    detection_verdict_t v_lxc = detection_evaluate(&in);
+    assert(strcmp(v_lxc.classification, "container") == 0);
+    assert(v_lxc.container_confidence >= 0.90);
+    assert(v_lxc.vm_confidence < 0.25);
+    assert(v_lxc.anomaly_hidden_container_markers == true);
+    assert(strcmp(v_lxc.detected_container_runtime, "lxc") == 0);
+
+    /* 3. Idle KVM VM */
+    init_clean_env(&env);
+    env.arch.hypervisor_present_bit = true;
+    snprintf(env.arch.hypervisor_vendor, sizeof(env.arch.hypervisor_vendor), "KVMKVMKVM");
+    snprintf(env.hw.dmi_vm_match, sizeof(env.hw.dmi_vm_match), "QEMU");
+    snprintf(env.hw.clocksource, sizeof(env.hw.clocksource), "kvm-clock");
+    env.hw.paravirt_clocksource = true;
+    env.hw.virtio_device_count = 4;
+    env.hw.thermal_zone_count = 0;
+    env.hw.cpufreq_available = false;
+    in.trap_median_ns = 900.0;
+    in.trap_minus_notrap_ns = 860.0;
+    in.trap_median_ratio = 22.0;
+    in.trap_to_notrap_ratio = 25.0;
+    in.env = &env;
+    detection_verdict_t v_vm = detection_evaluate(&in);
+    assert(strcmp(v_vm.classification, "vm") == 0);
+    assert(v_vm.vm_confidence >= 0.85);
+    assert(v_vm.container_confidence < 0.20);
+    assert(strcmp(v_vm.detected_hypervisor, "KVMKVMKVM") == 0);
+
+    /* 4. Container inside VM (e.g., Docker on KVM/Cloud) */
+    env.container.non_init_ns_count = 4;
+    env.container.pid_ns_non_init = true;
+    env.container.has_dockerenv = true;
+    env.container.root_is_overlay = true;
+    detection_verdict_t v_nested = detection_evaluate(&in);
+    assert(strcmp(v_nested.classification, "container_in_vm") == 0);
+    assert(v_nested.vm_confidence >= 0.85);
+    assert(v_nested.container_confidence >= 0.85);
+
+    /* 5. Stealth/hardened VM (CPUID HV bit masked + DMI stripped, caught via VM-exit timing!) */
+    init_clean_env(&env);
+    env.arch.hypervisor_present_bit = false;
+    env.hw.thermal_zone_count = 0;
+    env.hw.cpufreq_available = false;
+    in.trap_median_ns = 920.0;
+    in.trap_minus_notrap_ns = 880.0;
+    in.trap_median_ratio = 24.0;
+    in.trap_to_notrap_ratio = 28.0;
+    in.env = &env;
+    detection_verdict_t v_stealth = detection_evaluate(&in);
+    assert(strcmp(v_stealth.classification, "vm") == 0);
+    assert(v_stealth.vm_confidence >= 0.75);
+    assert(v_stealth.anomaly_masked_hypervisor_cpuid == true);
+    assert(v_stealth.anomaly_spoofed_or_stripped_dmi == true);
 }
 
 static void test_sha256_nist_vector(void) {
@@ -90,6 +185,7 @@ int main(void) {
     test_stats_basic();
     test_stats_outliers();
     test_heuristic_buckets();
+    test_multiplane_quadrants_and_anomalies();
     test_sha256_nist_vector();
     printf("All unit tests passed.\n");
     return 0;

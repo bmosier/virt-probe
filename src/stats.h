@@ -1,6 +1,9 @@
 #ifndef TIMING_BENCH_STATS_H
 #define TIMING_BENCH_STATS_H
 
+#include "env_probes.h"
+
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -24,17 +27,53 @@ typedef struct {
     const char *classification_hypothesis;
 } heuristic_result_t;
 
-/*
- * Computes exact sorted quantiles (min, p50, p95, p99, max), two-pass mean
- * and sample standard deviation, and 3-sigma outlier count.
- * Copies input so caller's array order is preserved.
- * Returns 0 on success, -1 on invalid input or allocation failure.
- */
+typedef struct {
+    /* Timing inputs */
+    double trap_median_ns;
+    double trap_minus_notrap_ns;
+    double trap_median_ratio;
+    double trap_to_notrap_ratio;
+    double observation_window_sec;
+    uint64_t stall_count_gt_100us;
+    uint64_t stall_count_gt_1ms;
+    double max_gap_ns;
+    uint64_t steal_ticks_delta;
+    double rt_vs_mono_drift_ppm;
+    double max_checkpoint_drift_ppm;
+    double page_fault_median_ns;
+    bool is_x86_64;
+
+    /* Environment introspection signals */
+    const env_signals_t *env;
+} detection_inputs_t;
+
+typedef struct {
+    /* Per-plane normalized scores [0.0, 1.0] */
+    double timing_trap_score;
+    double timing_jitter_score;
+    double timing_drift_score;
+    double timing_vm_score;
+    double arch_vm_score;
+    double hardware_vm_score;
+
+    /* Two orthogonal axes */
+    double vm_confidence;
+    double container_confidence;
+
+    /* Final 2x2 verdict */
+    const char *classification; /* bare_metal | container | vm | container_in_vm | inconclusive */
+    char detected_hypervisor[64];
+    char detected_container_runtime[64];
+
+    /* Cross-layer contradiction / evasion indicators */
+    bool anomaly_masked_hypervisor_cpuid;
+    bool anomaly_spoofed_or_stripped_dmi;
+    bool anomaly_hidden_container_markers;
+    bool anomaly_noisy_host_contradiction;
+} detection_verdict_t;
+
 int stats_compute(const double *samples, size_t count, stats_summary_t *out);
 
-/*
- * Evaluates the experimental multi-signal heuristic from spec Section 4.4.
- */
 heuristic_result_t heuristic_evaluate(
     double trap_median_ratio,
     double observation_window_sec,
@@ -44,5 +83,7 @@ heuristic_result_t heuristic_evaluate(
     double rt_vs_mono_drift_ppm,
     double max_checkpoint_drift_ppm
 );
+
+detection_verdict_t detection_evaluate(const detection_inputs_t *in);
 
 #endif /* TIMING_BENCH_STATS_H */

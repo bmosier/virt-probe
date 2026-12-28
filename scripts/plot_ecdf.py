@@ -53,8 +53,10 @@ def parse_args() -> argparse.Namespace:
             "probe_a_tsc",
             "probe_a_clock",
             "probe_b_trap",
+            "probe_b_notrap",
             "probe_b_syscall",
             "probe_c_jitter",
+            "probe_e_page_fault",
         ],
         help="Probe series to plot (default: probe_b_trap).",
     )
