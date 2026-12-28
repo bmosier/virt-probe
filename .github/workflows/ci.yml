@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test (${{ matrix.cc }})
+        run: |
+          make CC=${{ matrix.cc }} all
+          make CC=${{ matrix.cc }} test
+      - name: Sanitizer debug build (${{ matrix.cc }})
+        run: |
+          make CC=${{ matrix.cc }} debug
+          ./timing_bench_debug --samples 200 --warmup 50 --window 1 --label ci_san --trial 1
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test (macOS Clang)
+        run: |
+          make CC=clang all
+          make CC=clang test
+      - name: Sanitizer debug build (macOS Clang)
+        run: |
+          make CC=clang debug
+          ./timing_bench_debug --samples 200 --warmup 50 --window 1 --label ci_macos_san --trial 1

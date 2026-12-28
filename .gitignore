@@ -1,0 +1,10 @@
+timing_bench
+timing_bench_debug
+timing_bench_static
+test_stats_runner
+*.o
+*.csv
+*.json
+results/
+.DS_Store
+__pycache__/
