@@ -11,7 +11,7 @@ typedef struct {
     char os_name[64];
     char kernel_version[128];
     char cpu_model[256];
-    char architecture[32];
+    char architecture[65];
     char compiler[128];
     char scaling_governor[64];
     char binary_sha256[65];
