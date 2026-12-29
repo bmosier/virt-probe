@@ -57,10 +57,24 @@ typedef struct {
     stats_summary_t per_page_ns;
 } probe_e_result_t;
 
+typedef struct {
+    size_t leaf_samples;
+    double leaf0_median_ns;
+    double leaf1_median_ns;
+    double leaf_hv_median_ns;  /* 0x40000000 */
+    double leaf_ext_median_ns; /* 0x80000000 */
+    double rdtsc_zero_delta_fraction;
+    uint64_t rdtsc_backward_count;
+    bool rdtsc_exiting_suspected;
+    const char *vm_exit_tier; /* native_silicon | single_layer_vm_exit | nested_or_emulated_vm_exit | non_x86 */
+} probe_f_result_t;
+
 int run_probe_a(const probe_config_t *cfg, probe_a_result_t *out);
 int run_probe_b(const probe_config_t *cfg, const probe_a_result_t *probe_a, probe_b_result_t *out);
 int run_probe_c(const probe_config_t *cfg, probe_c_result_t *out);
 int run_probe_d(const probe_config_t *cfg, probe_d_result_t *out);
 int run_probe_e(const probe_config_t *cfg, probe_e_result_t *out);
+int run_probe_f(const probe_config_t *cfg, const probe_a_result_t *pa,
+                const probe_b_result_t *pb, probe_f_result_t *out);
 
 #endif /* TIMING_BENCH_PROBES_H */

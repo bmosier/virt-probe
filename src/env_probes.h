@@ -13,13 +13,21 @@ typedef struct {
     char clocksource[64];
     char dmi_vm_match[64];
     char pci_vm_match[64];
+    char pci_subsys_vm_match[64];
     char mac_oui_match[64];
     char block_vm_match[64];
+    char acpi_oem_vm_match[64];
     int virtio_device_count;
     int thermal_zone_count;
+    int pci_device_count;
+    int pci_unique_vendors;
+    int acpi_table_count;
+    bool acpi_waet_present;
+    bool qemu_fw_cfg_present;
     bool cpufreq_available;
     bool paravirt_clocksource;
     bool devicetree_vm_match;
+    bool windows_hv_guest_reg;
 } hardware_signals_t;
 
 typedef struct {
@@ -39,6 +47,7 @@ typedef struct {
     bool root_is_overlay;
     bool has_dockerenv;
     bool has_containerenv;
+    bool windows_container_detected;
     char systemd_container[64];
     char cgroup_hint[64];
 
@@ -55,11 +64,11 @@ typedef struct {
 } env_signals_t;
 
 /*
- * Collects architectural (CPUID/sysctl), hardware/firmware (DMI, PCI, VirtIO,
- * clocksource, MAC OUI, block models, thermal), and container/namespace
- * (PROC_*_INIT_INO, uid_map, mountinfo, cgroup, cpuset, seccomp) signals.
- * Call BEFORE pinning the process to a single CPU so affinity_cpu_count
- * reflects the guest's allowed cpuset.
+ * Collects architectural (CPUID/sysctl), hardware/firmware (DMI/SMBIOS, ACPI WAET/OEM,
+ * PCI vendor & subsystem IDs, VirtIO, qemu_fw_cfg, clocksource, MAC OUI, block models,
+ * thermal), and container/namespace (PROC_*_INIT_INO, uid_map, mountinfo, cgroup,
+ * cpuset, seccomp, Windows container registry) signals.
+ * Call BEFORE pinning the process to a single CPU so affinity_cpu_count reflects cpuset.
  */
 void env_collect_signals(env_signals_t *out, bool cpufreq_available);
 

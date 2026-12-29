@@ -1,3 +1,7 @@
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
 #include "stats.h"
 
 #include <math.h>
@@ -111,11 +115,6 @@ heuristic_result_t heuristic_evaluate(
     double rt_vs_mono_drift_ppm,
     double max_checkpoint_drift_ppm
 ) {
-    /*
-     * Empirically calibrated timing-only heuristic (v2):
-     * An idle KVM host produces saturated S_trap (~1.0) with low jitter/drift;
-     * w_trap = 0.70 ensures clear VM-exit trap latency alone crosses 0.65 -> vm_like.
-     */
     const double w_trap = 0.70;
     const double w_jitter = 0.20;
     const double w_drift = 0.10;
@@ -168,12 +167,10 @@ detection_verdict_t detection_evaluate(const detection_inputs_t *in) {
     }
 
     /* -------- Plane 1: Microarchitectural Timing VM Score -------- */
-    /* Ratio score + frequency-invariant paired differential (cpuid - mfence) */
     double ratio_score = clamp01((in->trap_median_ratio - 5.0) / 13.0);
     double notrap_ratio_score = clamp01((in->trap_to_notrap_ratio - 4.0) / 12.0);
     double abs_diff_score = 0.0;
     if (in->is_x86_64) {
-        /* Bare metal cpuid - mfence is ~20-80 ns; VM-exit is ~400-1500+ ns */
         abs_diff_score = clamp01((in->trap_minus_notrap_ns - 120.0) / 300.0);
     }
     double s_trap = abs_diff_score;
@@ -183,6 +180,9 @@ detection_verdict_t detection_evaluate(const detection_inputs_t *in) {
     if (notrap_ratio_score > s_trap && (!in->is_x86_64 || in->trap_median_ns > 150.0)) {
         s_trap = notrap_ratio_score;
     }
+    if (in->rdtsc_exiting_suspected && s_trap < 0.85) {
+        s_trap = 0.85;
+    }
 
     double win = in->observation_window_sec > 0.0 ? in->observation_window_sec : 1.0;
     double rate_1ms = (double)in->stall_count_gt_1ms / win;
@@ -191,11 +191,8 @@ detection_verdict_t detection_evaluate(const detection_inputs_t *in) {
     double s_jitter = clamp01(0.55 * clamp01(rate_1ms / 1.0) +
                               0.25 * clamp01(rate_100us / 10.0) +
                               0.20 * gap_term);
-    if (in->steal_ticks_delta > 0) {
-        /* Explicit kernel-reported paravirtual steal time is a strong VM indicator */
-        if (s_jitter < 0.80) {
-            s_jitter = 0.80;
-        }
+    if (in->steal_ticks_delta > 0 && s_jitter < 0.80) {
+        s_jitter = 0.80;
     }
 
     double worst_ppm = fabs(in->rt_vs_mono_drift_ppm);
@@ -213,6 +210,7 @@ detection_verdict_t detection_evaluate(const detection_inputs_t *in) {
     v.timing_jitter_score = s_jitter;
     v.timing_drift_score = s_drift;
     v.timing_vm_score = timing_vm;
+    v.anomaly_rdtsc_exiting_suspected = in->rdtsc_exiting_suspected;
 
     /* -------- Plane 2: Architectural (CPUID / macOS HV) -------- */
     double arch_vm = 0.0;
@@ -246,8 +244,23 @@ detection_verdict_t detection_evaluate(const detection_inputs_t *in) {
                 snprintf(v.detected_hypervisor, sizeof(v.detected_hypervisor), "%s", h->clocksource);
             }
         }
+        if (h->acpi_waet_present) {
+            hw_vm += 0.40;
+        }
+        if (strcmp(h->acpi_oem_vm_match, "none") != 0) {
+            hw_vm += 0.35;
+            if (strcmp(v.detected_hypervisor, "none") == 0) {
+                snprintf(v.detected_hypervisor, sizeof(v.detected_hypervisor), "%s", h->acpi_oem_vm_match);
+            }
+        }
         if (h->virtio_device_count > 0) {
             hw_vm += 0.35;
+        }
+        if (h->qemu_fw_cfg_present) {
+            hw_vm += 0.35;
+            if (strcmp(v.detected_hypervisor, "none") == 0) {
+                snprintf(v.detected_hypervisor, sizeof(v.detected_hypervisor), "QEMU");
+            }
         }
         if (strcmp(h->pci_vm_match, "none") != 0) {
             hw_vm += 0.35;
@@ -255,16 +268,28 @@ detection_verdict_t detection_evaluate(const detection_inputs_t *in) {
                 snprintf(v.detected_hypervisor, sizeof(v.detected_hypervisor), "%s", h->pci_vm_match);
             }
         }
+        if (strcmp(h->pci_subsys_vm_match, "none") != 0) {
+            hw_vm += 0.30;
+            if (strcmp(v.detected_hypervisor, "none") == 0) {
+                snprintf(v.detected_hypervisor, sizeof(v.detected_hypervisor), "%s", h->pci_subsys_vm_match);
+            }
+        }
+        if (h->windows_hv_guest_reg) {
+            hw_vm += 0.45;
+            if (strcmp(v.detected_hypervisor, "none") == 0) {
+                snprintf(v.detected_hypervisor, sizeof(v.detected_hypervisor), "Hyper-V");
+            }
+        }
         if (strcmp(h->block_vm_match, "none") != 0) {
             hw_vm += 0.25;
         }
-        /* MAC OUI is weak alone (Proxmox uses bc:24:11 on LXCs too), small corroborating bump */
         if (strcmp(h->mac_oui_match, "none") != 0 &&
             strstr(h->mac_oui_match, "Proxmox") == NULL) {
             hw_vm += 0.20;
         }
         if (!h->cpufreq_available && h->thermal_zone_count == 0 &&
             strcmp(h->clocksource, "mach_continuous") != 0 &&
+            strcmp(h->clocksource, "qpc") != 0 &&
             strcmp(h->clocksource, "unavailable") != 0) {
             hw_vm += 0.15;
         }
@@ -272,7 +297,6 @@ detection_verdict_t detection_evaluate(const detection_inputs_t *in) {
     hw_vm = clamp01(hw_vm);
     v.hardware_vm_score = hw_vm;
 
-    /* Fuse VM axis: weighted average + strong-plane dominance (so spoofing one plane cannot hide another) */
     double vm_fused = 0.40 * arch_vm + 0.35 * hw_vm + 0.25 * timing_vm;
     if (arch_vm >= 0.90 && vm_fused < 0.85) {
         vm_fused = 0.85;
@@ -281,7 +305,6 @@ detection_verdict_t detection_evaluate(const detection_inputs_t *in) {
         vm_fused = 0.80;
     }
     if (s_trap >= 0.85 && vm_fused < 0.78) {
-        /* Unambiguous VM-exit tax even if CPUID + DMI are masked */
         vm_fused = 0.78;
     }
     v.vm_confidence = clamp01(vm_fused);
@@ -321,6 +344,11 @@ detection_verdict_t detection_evaluate(const detection_inputs_t *in) {
             has_explicit_marker = true;
             snprintf(v.detected_container_runtime, sizeof(v.detected_container_runtime), "podman");
         }
+        if (c->windows_container_detected) {
+            cont += 0.75;
+            has_explicit_marker = true;
+            snprintf(v.detected_container_runtime, sizeof(v.detected_container_runtime), "windows_container");
+        }
         if (strcmp(c->systemd_container, "none") != 0) {
             cont += 0.25;
             has_explicit_marker = true;
@@ -347,7 +375,6 @@ detection_verdict_t detection_evaluate(const detection_inputs_t *in) {
                      "namespace_isolated");
         }
 
-        /* Cross-layer contradiction / anomaly flags */
         if (s_trap >= 0.70 && in->env->arch.cpuid_supported &&
             (!in->env->arch.hypervisor_present_bit ||
              strcmp(in->env->arch.hypervisor_vendor, "none") == 0)) {
@@ -368,7 +395,6 @@ detection_verdict_t detection_evaluate(const detection_inputs_t *in) {
     }
     v.container_confidence = clamp01(cont);
 
-    /* -------- Final 2x2 Quadrant Classification -------- */
     bool is_vm = (v.vm_confidence >= 0.55);
     bool is_cont = (v.container_confidence >= 0.55);
 

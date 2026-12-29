@@ -20,7 +20,7 @@ jobs:
       - name: Sanitizer debug build (${{ matrix.cc }})
         run: |
           make CC=${{ matrix.cc }} debug
-          ./timing_bench_debug --samples 200 --warmup 50 --window 1 --label ci_san --trial 1
+          ./timing_bench_debug --samples 200 --warmup 50 --window 1 --cpu auto --summary --label ci_san --trial 1
 
   macos:
     runs-on: macos-latest
@@ -33,4 +33,32 @@ jobs:
       - name: Sanitizer debug build (macOS Clang)
         run: |
           make CC=clang debug
-          ./timing_bench_debug --samples 200 --warmup 50 --window 1 --label ci_macos_san --trial 1
+          ./timing_bench_debug --samples 200 --warmup 50 --window 1 --cpu auto --summary --label ci_macos_san --trial 1
+
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Build and test (MSVC C11)
+        shell: cmd
+        run: |
+          cl /O2 /W4 /std:c11 /D_CRT_SECURE_NO_WARNINGS src\main.c src\platform.c src\env_probes.c src\probes.c src\stats.c src\sha256.c /Fe:timing_bench.exe advapi32.lib
+          cl /O2 /W4 /std:c11 /D_CRT_SECURE_NO_WARNINGS tests\test_stats.c src\stats.c src\sha256.c /Fe:test_stats_runner.exe
+          test_stats_runner.exe
+          timing_bench.exe --samples 200 --warmup 50 --window 1 --cpu auto --summary --label ci_win_msvc --trial 1 --json smoke_win.json
+          python -c "import json; d=json.load(open('smoke_win.json')); v=d['detection_verdict']; print('Windows MSVC smoke:', v['classification'], 'vm=', v['vm_confidence'], 'hv=', v['detected_hypervisor'], 'waet=', d['environment_signals']['hardware']['acpi_waet_present'])"
+
+  windows-mingw:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test (MinGW GCC)
+        shell: bash
+        run: |
+          gcc -O2 -std=c11 -Wall -Wextra -Wpedantic src/main.c src/platform.c src/env_probes.c src/probes.c src/stats.c src/sha256.c -o timing_bench.exe -lm -ladvapi32
+          gcc -O2 -std=c11 -Wall -Wextra -Wpedantic tests/test_stats.c src/stats.c src/sha256.c -o test_stats_runner.exe -lm
+          ./test_stats_runner.exe
+          ./timing_bench.exe --samples 200 --warmup 50 --window 1 --cpu auto --summary --label ci_win_mingw --trial 1 --json smoke_mingw.json
+          python -c "import json; d=json.load(open('smoke_mingw.json')); v=d['detection_verdict']; print('Windows MinGW smoke:', v['classification'], 'vm=', v['vm_confidence'], 'hv=', v['detected_hypervisor'])"

@@ -1,3 +1,7 @@
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
 #include "probes.h"
 #include "platform.h"
 
@@ -43,10 +47,8 @@ int run_probe_a(const probe_config_t *cfg, probe_a_result_t *out) {
 
     const double inv_cpns = (cfg->cycles_per_ns > 0.0) ? (1.0 / cfg->cycles_per_ns) : 1.0;
 
-    /* Brief compute ramp to lift CPU out of deep C-states / idle P-states */
     platform_cpu_ramp(25u);
 
-    /* Warmup */
     volatile uint64_t sink = 0;
     for (size_t i = 0; i < cfg->warmup; ++i) {
         uint64_t c0 = platform_read_cycles();
@@ -133,7 +135,6 @@ int run_probe_b(const probe_config_t *cfg, const probe_a_result_t *probe_a, prob
 
     const double inv_cpns = (cfg->cycles_per_ns > 0.0) ? (1.0 / cfg->cycles_per_ns) : 1.0;
 
-    /* Warmup */
     volatile uint64_t sink = 0;
     for (size_t i = 0; i < cfg->warmup; ++i) {
         sink ^= platform_exec_trap();
@@ -218,7 +219,7 @@ int run_probe_b(const probe_config_t *cfg, const probe_a_result_t *probe_a, prob
             sys_csv[i].delta_ns = ns_sys;
             sys_csv[i].delta_cycles = dc_sys;
             sys_csv[i].timestamp_mono_ns = ts;
-            sys_csv[i].aux = "getpid";
+            sys_csv[i].aux = "syscall";
         }
     }
 
@@ -420,7 +421,6 @@ int run_probe_e(const probe_config_t *cfg, probe_e_result_t *out) {
         bursts = 500u;
     }
 
-    /* Warmup */
     for (size_t i = 0; i < 8u; ++i) {
         (void)platform_page_fault_burst_ns(PROBE_E_PAGES_PER_BURST);
     }
@@ -458,4 +458,83 @@ int run_probe_e(const probe_config_t *cfg, probe_e_result_t *out) {
     free(per_page);
     free(csv);
     return rc;
+}
+
+/* ---------------- Probe F: Multi-Leaf CPUID & RDTSC Exiting Profile ---------------- */
+
+static double measure_cpuid_leaf_median_ns(uint32_t leaf, size_t n, double inv_cpns) {
+    double *buf = (double *)malloc(n * sizeof(double));
+    if (!buf) {
+        return 0.0;
+    }
+    volatile uint64_t sink = 0;
+    for (size_t i = 0; i < 64u; ++i) {
+        sink ^= platform_exec_cpuid_leaf(leaf);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t c0 = platform_read_cycles();
+        sink ^= platform_exec_cpuid_leaf(leaf);
+        uint64_t c1 = platform_read_cycles();
+        uint64_t dc = (c1 >= c0) ? (c1 - c0) : 0u;
+        buf[i] = (double)dc * inv_cpns;
+    }
+    (void)sink;
+    stats_summary_t st;
+    double med = 0.0;
+    if (stats_compute(buf, n, &st) == 0) {
+        med = st.median_val;
+    }
+    free(buf);
+    return med;
+}
+
+int run_probe_f(const probe_config_t *cfg, const probe_a_result_t *pa,
+                const probe_b_result_t *pb, probe_f_result_t *out) {
+    if (!cfg || !pa || !pb || !out) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+
+    const double inv_cpns = (cfg->cycles_per_ns > 0.0) ? (1.0 / cfg->cycles_per_ns) : 1.0;
+    size_t n = cfg->samples / 10u;
+    if (n < 100u) n = 100u;
+    if (n > 2000u) n = 2000u;
+    out->leaf_samples = n;
+
+    /* Check back-to-back cycle counter monotonicity & zero-delta fraction */
+    uint64_t zeros = 0;
+    uint64_t backwards = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t c0 = platform_read_cycles();
+        uint64_t c1 = platform_read_cycles();
+        if (c1 == c0) {
+            ++zeros;
+        } else if (c1 < c0) {
+            ++backwards;
+        }
+    }
+    out->rdtsc_zero_delta_fraction = (double)zeros / (double)n;
+    out->rdtsc_backward_count = backwards;
+
+#if defined(__x86_64__) || defined(_M_X64)
+    out->leaf0_median_ns = measure_cpuid_leaf_median_ns(0x0u, n, inv_cpns);
+    out->leaf1_median_ns = measure_cpuid_leaf_median_ns(0x1u, n, inv_cpns);
+    out->leaf_hv_median_ns = measure_cpuid_leaf_median_ns(0x40000000u, n, inv_cpns);
+    out->leaf_ext_median_ns = measure_cpuid_leaf_median_ns(0x80000000u, n, inv_cpns);
+
+    if (pa->tsc_ns.median_val >= 150.0) {
+        out->rdtsc_exiting_suspected = true;
+    }
+
+    if (out->leaf0_median_ns >= 2500.0 || out->rdtsc_exiting_suspected) {
+        out->vm_exit_tier = "nested_or_emulated_vm_exit";
+    } else if (pb->diff_ns.median_val >= 120.0 || out->leaf0_median_ns >= 250.0) {
+        out->vm_exit_tier = "single_layer_vm_exit";
+    } else {
+        out->vm_exit_tier = "native_silicon";
+    }
+#else
+    out->vm_exit_tier = "non_x86";
+#endif
+    return 0;
 }

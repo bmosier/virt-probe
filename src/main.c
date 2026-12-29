@@ -1,3 +1,7 @@
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
 #include "env_probes.h"
 #include "platform.h"
 #include "probes.h"
@@ -30,7 +34,7 @@ typedef struct {
 static void print_usage(const char *prog) {
     fprintf(stdout,
             "Usage: %s [OPTIONS]\n\n"
-            "C11 multi-plane VM/container detector and timing characterization utility.\n\n"
+            "C11 multi-plane VM/container detector and timing characterization utility (Linux/macOS/Windows).\n\n"
             "Options:\n"
             "  --samples N    Sample count for Probe A and Probe B (default: 10000)\n"
             "  --warmup N     Warmup iterations discarded per probe (default: 2000)\n"
@@ -182,6 +186,7 @@ static void emit_json(
     const probe_c_result_t *pc,
     const probe_d_result_t *pd,
     const probe_e_result_t *pe,
+    const probe_f_result_t *pf,
     const env_signals_t *env,
     const detection_verdict_t *verdict,
     const heuristic_result_t *heur
@@ -234,7 +239,7 @@ static void emit_json(
     fprintf(fp, "      \"paired_trap_minus_notrap\": {\n");
     write_stats_fields(fp, &pb->diff_ns, "        ");
     fprintf(fp, "\n      },\n");
-    fprintf(fp, "      \"syscall_getpid\": {\n");
+    fprintf(fp, "      \"syscall_baseline\": {\n");
     write_stats_fields(fp, &pb->syscall_ns, "        ");
     fprintf(fp, "\n      }\n");
     fprintf(fp, "    },\n");
@@ -265,6 +270,18 @@ static void emit_json(
     fprintf(fp, "      \"per_page_ns\": {\n");
     write_stats_fields(fp, &pe->per_page_ns, "        ");
     fprintf(fp, "\n      }\n");
+    fprintf(fp, "    },\n");
+
+    fprintf(fp, "    \"probe_f_microarch_profile\": {\n");
+    fprintf(fp, "      \"leaf_samples\": %zu,\n", pf->leaf_samples);
+    fprintf(fp, "      \"cpuid_leaf0_median_ns\": %.3f,\n", safe_num(pf->leaf0_median_ns));
+    fprintf(fp, "      \"cpuid_leaf1_median_ns\": %.3f,\n", safe_num(pf->leaf1_median_ns));
+    fprintf(fp, "      \"cpuid_leaf_hv_median_ns\": %.3f,\n", safe_num(pf->leaf_hv_median_ns));
+    fprintf(fp, "      \"cpuid_leaf_ext_median_ns\": %.3f,\n", safe_num(pf->leaf_ext_median_ns));
+    fprintf(fp, "      \"rdtsc_zero_delta_fraction\": %.6f,\n", safe_num(pf->rdtsc_zero_delta_fraction));
+    fprintf(fp, "      \"rdtsc_backward_count\": %" PRIu64 ",\n", pf->rdtsc_backward_count);
+    fprintf(fp, "      \"rdtsc_exiting_suspected\": %s,\n", pf->rdtsc_exiting_suspected ? "true" : "false");
+    fprintf(fp, "      \"vm_exit_tier\": "); json_write_escaped(fp, pf->vm_exit_tier); fprintf(fp, "\n");
     fprintf(fp, "    }\n");
     fprintf(fp, "  },\n");
 
@@ -285,11 +302,19 @@ static void emit_json(
     fprintf(fp, "      \"paravirt_clocksource\": %s,\n", env->hw.paravirt_clocksource ? "true" : "false");
     fprintf(fp, "      \"dmi_vm_match\": "); json_write_escaped(fp, env->hw.dmi_vm_match); fprintf(fp, ",\n");
     fprintf(fp, "      \"pci_vm_match\": "); json_write_escaped(fp, env->hw.pci_vm_match); fprintf(fp, ",\n");
+    fprintf(fp, "      \"pci_subsys_vm_match\": "); json_write_escaped(fp, env->hw.pci_subsys_vm_match); fprintf(fp, ",\n");
     fprintf(fp, "      \"block_vm_match\": "); json_write_escaped(fp, env->hw.block_vm_match); fprintf(fp, ",\n");
     fprintf(fp, "      \"mac_oui_match\": "); json_write_escaped(fp, env->hw.mac_oui_match); fprintf(fp, ",\n");
+    fprintf(fp, "      \"acpi_oem_vm_match\": "); json_write_escaped(fp, env->hw.acpi_oem_vm_match); fprintf(fp, ",\n");
+    fprintf(fp, "      \"acpi_waet_present\": %s,\n", env->hw.acpi_waet_present ? "true" : "false");
+    fprintf(fp, "      \"acpi_table_count\": %d,\n", env->hw.acpi_table_count);
+    fprintf(fp, "      \"qemu_fw_cfg_present\": %s,\n", env->hw.qemu_fw_cfg_present ? "true" : "false");
+    fprintf(fp, "      \"pci_device_count\": %d,\n", env->hw.pci_device_count);
+    fprintf(fp, "      \"pci_unique_vendors\": %d,\n", env->hw.pci_unique_vendors);
     fprintf(fp, "      \"virtio_device_count\": %d,\n", env->hw.virtio_device_count);
     fprintf(fp, "      \"thermal_zone_count\": %d,\n", env->hw.thermal_zone_count);
-    fprintf(fp, "      \"cpufreq_available\": %s\n", env->hw.cpufreq_available ? "true" : "false");
+    fprintf(fp, "      \"cpufreq_available\": %s,\n", env->hw.cpufreq_available ? "true" : "false");
+    fprintf(fp, "      \"windows_hv_guest_reg\": %s\n", env->hw.windows_hv_guest_reg ? "true" : "false");
     fprintf(fp, "    },\n");
 
     fprintf(fp, "    \"container\": {\n");
@@ -304,6 +329,7 @@ static void emit_json(
     fprintf(fp, "      \"root_is_overlay\": %s,\n", env->container.root_is_overlay ? "true" : "false");
     fprintf(fp, "      \"has_dockerenv\": %s,\n", env->container.has_dockerenv ? "true" : "false");
     fprintf(fp, "      \"has_containerenv\": %s,\n", env->container.has_containerenv ? "true" : "false");
+    fprintf(fp, "      \"windows_container_detected\": %s,\n", env->container.windows_container_detected ? "true" : "false");
     fprintf(fp, "      \"systemd_container\": "); json_write_escaped(fp, env->container.systemd_container); fprintf(fp, ",\n");
     fprintf(fp, "      \"cgroup_hint\": "); json_write_escaped(fp, env->container.cgroup_hint); fprintf(fp, ",\n");
     fprintf(fp, "      \"present_cpu_count\": %d,\n", env->container.present_cpu_count);
@@ -329,21 +355,18 @@ static void emit_json(
     fprintf(fp, "    },\n");
     fprintf(fp, "    \"anomalies\": [\n");
     bool first_anom = true;
-    if (verdict->anomaly_masked_hypervisor_cpuid) {
-        fprintf(fp, "      \"masked_hypervisor_cpuid\"");
-        first_anom = false;
-    }
-    if (verdict->anomaly_spoofed_or_stripped_dmi) {
-        fprintf(fp, "%s      \"spoofed_or_stripped_dmi\"", first_anom ? "" : ",\n");
-        first_anom = false;
-    }
-    if (verdict->anomaly_hidden_container_markers) {
-        fprintf(fp, "%s      \"hidden_container_markers\"", first_anom ? "" : ",\n");
-        first_anom = false;
-    }
-    if (verdict->anomaly_noisy_host_contradiction) {
-        fprintf(fp, "%s      \"noisy_host_contradiction\"", first_anom ? "" : ",\n");
-        first_anom = false;
+    const struct { bool flag; const char *name; } anom_list[] = {
+        {verdict->anomaly_masked_hypervisor_cpuid, "masked_hypervisor_cpuid"},
+        {verdict->anomaly_spoofed_or_stripped_dmi, "spoofed_or_stripped_dmi"},
+        {verdict->anomaly_hidden_container_markers, "hidden_container_markers"},
+        {verdict->anomaly_noisy_host_contradiction, "noisy_host_contradiction"},
+        {verdict->anomaly_rdtsc_exiting_suspected, "rdtsc_exiting_suspected"}
+    };
+    for (size_t i = 0; i < sizeof(anom_list) / sizeof(anom_list[0]); ++i) {
+        if (anom_list[i].flag) {
+            fprintf(fp, "%s      \"%s\"", first_anom ? "" : ",\n", anom_list[i].name);
+            first_anom = false;
+        }
     }
     fprintf(fp, "%s    ]\n", first_anom ? "" : "\n");
     fprintf(fp, "  },\n");
@@ -364,14 +387,14 @@ static void emit_json(
 static void emit_summary_stderr(
     const cli_opts_t *opts,
     const probe_b_result_t *pb,
-    const probe_e_result_t *pe,
+    const probe_f_result_t *pf,
     const env_signals_t *env,
     const detection_verdict_t *v
 ) {
     fprintf(stderr,
             "[%s] verdict=%s (vm=%.2f [%s], container=%.2f [%s]) | "
-            "trap=%.1fns diff=%.1fns pflt=%.1fns | "
-            "hv_bit=%d clk=%s ns=%d/%d uid_shift=%d lxcfs=%d\n",
+            "trap=%.1fns diff=%.1fns tier=%s | "
+            "hv_bit=%d clk=%s waet=%d pci_sub=%s ns=%d/%d\n",
             opts->label,
             v->classification,
             v->vm_confidence,
@@ -380,13 +403,13 @@ static void emit_summary_stderr(
             v->detected_container_runtime,
             pb->trap_ns.median_val,
             pb->diff_ns.median_val,
-            pe->per_page_ns.median_val,
+            pf->vm_exit_tier,
             env->arch.hypervisor_present_bit ? 1 : 0,
             env->hw.clocksource,
+            env->hw.acpi_waet_present ? 1 : 0,
+            env->hw.pci_subsys_vm_match,
             env->container.non_init_ns_count,
-            env->container.namespaces_checked,
-            env->container.uid_map_shifted ? 1 : 0,
-            env->container.lxcfs_proc_mounts);
+            env->container.namespaces_checked);
 }
 
 int main(int argc, char **argv) {
@@ -395,7 +418,6 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Collect environment signals BEFORE pinning to 1 CPU so affinity_cpu_count reflects cpuset */
     env_signals_t env;
     platform_meta_t pre_meta;
     platform_collect_metadata(&pre_meta, opts.cpu >= 0 ? opts.cpu : 0, argc > 0 ? argv[0] : NULL);
@@ -442,12 +464,14 @@ int main(int argc, char **argv) {
     probe_c_result_t pc;
     probe_d_result_t pd;
     probe_e_result_t pe;
+    probe_f_result_t pf;
 
     if (run_probe_a(&pcfg, &pa) != 0 ||
         run_probe_b(&pcfg, &pa, &pb) != 0 ||
         run_probe_c(&pcfg, &pc) != 0 ||
         run_probe_d(&pcfg, &pd) != 0 ||
-        run_probe_e(&pcfg, &pe) != 0) {
+        run_probe_e(&pcfg, &pe) != 0 ||
+        run_probe_f(&pcfg, &pa, &pb, &pf) != 0) {
         fprintf(stderr, "error: probe execution failed\n");
         if (csv_fp) {
             fclose(csv_fp);
@@ -486,7 +510,8 @@ int main(int argc, char **argv) {
     din.rt_vs_mono_drift_ppm = pd.rt_vs_mono_drift_ppm;
     din.max_checkpoint_drift_ppm = pd.max_checkpoint_drift_ppm;
     din.page_fault_median_ns = pe.per_page_ns.median_val;
-#if defined(__x86_64__)
+    din.rdtsc_exiting_suspected = pf.rdtsc_exiting_suspected;
+#if defined(__x86_64__) || defined(_M_X64)
     din.is_x86_64 = true;
 #else
     din.is_x86_64 = false;
@@ -496,7 +521,7 @@ int main(int argc, char **argv) {
     detection_verdict_t verdict = detection_evaluate(&din);
 
     if (opts.print_summary) {
-        emit_summary_stderr(&opts, &pb, &pe, &env, &verdict);
+        emit_summary_stderr(&opts, &pb, &pf, &env, &verdict);
     }
 
     FILE *json_fp = stdout;
@@ -509,7 +534,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    emit_json(json_fp, &opts, &meta, timestamp_iso, &pa, &pb, &pc, &pd, &pe, &env, &verdict, &heur);
+    emit_json(json_fp, &opts, &meta, timestamp_iso, &pa, &pb, &pc, &pd, &pe, &pf, &env, &verdict, &heur);
 
     if (opts.json_path) {
         fclose(json_fp);

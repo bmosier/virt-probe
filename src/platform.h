@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define TIMING_BENCH_VERSION "2.0.0"
+#define TIMING_BENCH_VERSION "3.0.0"
 
 typedef struct {
     char os_name[64];
@@ -38,13 +38,13 @@ uint64_t platform_now_mono_raw_ns(void);
 /* Wall-clock realtime in nanoseconds. */
 uint64_t platform_now_realtime_ns(void);
 
-/* Serialized hardware cycle counter (or CLOCK_MONOTONIC_RAW fallback). */
+/* Serialized hardware cycle counter (or monotonic fallback). */
 uint64_t platform_read_cycles(void);
 
-/* Returns true if platform_read_cycles() is falling back to CLOCK_MONOTONIC_RAW. */
+/* Returns true if platform_read_cycles() falls back to OS monotonic clock. */
 bool platform_uses_cycle_fallback(void);
 
-/* Sleep for the requested number of milliseconds (used for calibration / Probe D). */
+/* Sleep for the requested number of milliseconds. */
 void platform_sleep_ms(uint32_t ms);
 
 /* Short busy compute ramp to wake CPU frequency scaling before latency probes. */
@@ -57,16 +57,19 @@ bool platform_pin_cpu(int *core_id);
 /* Initialize trap mechanism (on ARM64 tests EL0 sysreg access with SIGILL guard). */
 void platform_trap_init(platform_meta_t *meta);
 
-/* Execute one trap-heavy instruction (cpuid on x86_64, guarded sysreg on aarch64). */
+/* Execute one trap-heavy instruction (cpuid leaf 0 on x86_64, guarded sysreg on aarch64). */
 uint64_t platform_exec_trap(void);
+
+/* Execute cpuid with an arbitrary leaf on x86_64 (falls back to platform_exec_trap elsewhere). */
+uint64_t platform_exec_cpuid_leaf(uint32_t leaf);
 
 /* Execute one serializing non-trapping instruction (mfence on x86_64, dsb sy on aarch64). */
 uint64_t platform_exec_notrap(void);
 
-/* Execute one un-cached OS syscall boundary crossing (SYS_getpid / getpid). */
+/* Execute one un-cached OS syscall boundary crossing (SYS_getpid / getpid / GetThreadTimes). */
 uint64_t platform_exec_syscall(void);
 
-/* Measure anonymous mmap + page-touch + munmap of `pages` 4 KiB pages; returns elapsed ns. */
+/* Measure anonymous page allocation + touch + unmap of `pages` 4 KiB pages; returns elapsed ns. */
 uint64_t platform_page_fault_burst_ns(size_t pages);
 
 /* Read Linux /proc/stat aggregate steal ticks (0 on non-Linux or unavailable). */

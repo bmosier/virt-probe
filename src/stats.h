@@ -41,6 +41,7 @@ typedef struct {
     double rt_vs_mono_drift_ppm;
     double max_checkpoint_drift_ppm;
     double page_fault_median_ns;
+    bool rdtsc_exiting_suspected;
     bool is_x86_64;
 
     /* Environment introspection signals */
@@ -70,6 +71,7 @@ typedef struct {
     bool anomaly_spoofed_or_stripped_dmi;
     bool anomaly_hidden_container_markers;
     bool anomaly_noisy_host_contradiction;
+    bool anomaly_rdtsc_exiting_suspected;
 } detection_verdict_t;
 
 int stats_compute(const double *samples, size_t count, stats_summary_t *out);

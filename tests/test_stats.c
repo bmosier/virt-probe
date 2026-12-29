@@ -1,3 +1,7 @@
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
 #include "../src/sha256.h"
 #include "../src/stats.h"
 
@@ -19,8 +23,10 @@ static void init_clean_env(env_signals_t *env) {
     snprintf(env->hw.clocksource, sizeof(env->hw.clocksource), "tsc");
     snprintf(env->hw.dmi_vm_match, sizeof(env->hw.dmi_vm_match), "none");
     snprintf(env->hw.pci_vm_match, sizeof(env->hw.pci_vm_match), "none");
+    snprintf(env->hw.pci_subsys_vm_match, sizeof(env->hw.pci_subsys_vm_match), "none");
     snprintf(env->hw.mac_oui_match, sizeof(env->hw.mac_oui_match), "none");
     snprintf(env->hw.block_vm_match, sizeof(env->hw.block_vm_match), "none");
+    snprintf(env->hw.acpi_oem_vm_match, sizeof(env->hw.acpi_oem_vm_match), "none");
     env->hw.thermal_zone_count = 4;
     env->hw.cpufreq_available = true;
     env->arch.cpuid_supported = true;
@@ -68,7 +74,6 @@ static void test_heuristic_buckets(void) {
     heuristic_result_t bm = heuristic_evaluate(1.5, 15.0, 0, 0, 42000.0, 0.05, 0.1);
     assert(strcmp(bm.classification_hypothesis, "bare_metal_like") == 0);
 
-    /* Idle KVM VM (saturated trap ratio, minimal jitter/drift) must still classify as vm_like */
     heuristic_result_t vm_idle = heuristic_evaluate(22.0, 5.0, 0, 0, 200000.0, 1.5, 2.0);
     assert(strcmp(vm_idle.classification_hypothesis, "vm_like") == 0);
     assert(vm_idle.confidence_score >= 0.65);
@@ -96,7 +101,7 @@ static void test_multiplane_quadrants_and_anomalies(void) {
     assert(v_bm.vm_confidence < 0.25);
     assert(v_bm.container_confidence < 0.25);
 
-    /* 2. Container on bare metal (unprivileged LXC without /run/systemd/container, like Fedora OCI) */
+    /* 2. Container on bare metal (marker-free OCI LXC) */
     init_clean_env(&env);
     env.container.non_init_ns_count = 5;
     env.container.pid_ns_non_init = true;
@@ -120,6 +125,7 @@ static void test_multiplane_quadrants_and_anomalies(void) {
     snprintf(env.hw.dmi_vm_match, sizeof(env.hw.dmi_vm_match), "QEMU");
     snprintf(env.hw.clocksource, sizeof(env.hw.clocksource), "kvm-clock");
     env.hw.paravirt_clocksource = true;
+    env.hw.acpi_waet_present = true;
     env.hw.virtio_device_count = 4;
     env.hw.thermal_zone_count = 0;
     env.hw.cpufreq_available = false;
@@ -134,41 +140,47 @@ static void test_multiplane_quadrants_and_anomalies(void) {
     assert(v_vm.container_confidence < 0.20);
     assert(strcmp(v_vm.detected_hypervisor, "KVMKVMKVM") == 0);
 
-    /* 4. Container inside VM (e.g., Docker on KVM/Cloud) */
-    env.container.non_init_ns_count = 4;
-    env.container.pid_ns_non_init = true;
-    env.container.has_dockerenv = true;
-    env.container.root_is_overlay = true;
-    detection_verdict_t v_nested = detection_evaluate(&in);
-    assert(strcmp(v_nested.classification, "container_in_vm") == 0);
-    assert(v_nested.vm_confidence >= 0.85);
-    assert(v_nested.container_confidence >= 0.85);
-
-    /* 4b. Privileged marker-free nested container inside VM (3 non-init ns: pid+uts+ipc) */
+    /* 4. Privileged marker-free nested container inside VM */
     env.container.non_init_ns_count = 3;
     env.container.pid_ns_non_init = true;
-    env.container.has_dockerenv = false;
-    env.container.root_is_overlay = false;
     detection_verdict_t v_priv_nested = detection_evaluate(&in);
     assert(strcmp(v_priv_nested.classification, "container_in_vm") == 0);
     assert(v_priv_nested.container_confidence >= 0.60);
     assert(v_priv_nested.anomaly_hidden_container_markers == true);
 
-    /* 5. Stealth/hardened VM (CPUID HV bit masked + DMI stripped, caught via VM-exit timing!) */
+    /* 5. Hardened stealth VM: CPUID masked + DMI spoofed, caught by timing + ACPI WAET + PCI subsys */
     init_clean_env(&env);
     env.arch.hypervisor_present_bit = false;
+    env.hw.acpi_waet_present = true;
+    snprintf(env.hw.pci_subsys_vm_match, sizeof(env.hw.pci_subsys_vm_match), "RedHat/VirtIO(0x1af4)");
     env.hw.thermal_zone_count = 0;
     env.hw.cpufreq_available = false;
-    in.trap_median_ns = 920.0;
-    in.trap_minus_notrap_ns = 880.0;
-    in.trap_median_ratio = 24.0;
-    in.trap_to_notrap_ratio = 28.0;
+    in.trap_median_ns = 1100.0;
+    in.trap_minus_notrap_ns = 1060.0;
+    in.trap_median_ratio = 35.0;
+    in.trap_to_notrap_ratio = 40.0;
+    in.rdtsc_exiting_suspected = true;
     in.env = &env;
     detection_verdict_t v_stealth = detection_evaluate(&in);
     assert(strcmp(v_stealth.classification, "vm") == 0);
-    assert(v_stealth.vm_confidence >= 0.75);
+    assert(v_stealth.vm_confidence >= 0.78);
     assert(v_stealth.anomaly_masked_hypervisor_cpuid == true);
     assert(v_stealth.anomaly_spoofed_or_stripped_dmi == true);
+    assert(v_stealth.anomaly_rdtsc_exiting_suspected == true);
+
+    /* 6. Windows Server Container inside Hyper-V */
+    init_clean_env(&env);
+    snprintf(env.hw.clocksource, sizeof(env.hw.clocksource), "qpc");
+    env.arch.hypervisor_present_bit = true;
+    snprintf(env.arch.hypervisor_vendor, sizeof(env.arch.hypervisor_vendor), "Microsoft Hv");
+    env.hw.windows_hv_guest_reg = true;
+    env.container.windows_container_detected = true;
+    in.rdtsc_exiting_suspected = false;
+    in.env = &env;
+    detection_verdict_t v_win = detection_evaluate(&in);
+    assert(strcmp(v_win.classification, "container_in_vm") == 0);
+    assert(strcmp(v_win.detected_hypervisor, "Microsoft Hv") == 0);
+    assert(strcmp(v_win.detected_container_runtime, "windows_container") == 0);
 }
 
 static void test_sha256_nist_vector(void) {

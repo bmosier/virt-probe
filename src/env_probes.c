@@ -1,17 +1,27 @@
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
 #include "env_probes.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#elif defined(__linux__)
+#include <dirent.h>
+#include <sched.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-#if defined(__linux__)
-#include <sched.h>
 #elif defined(__APPLE__)
 #include <sys/sysctl.h>
+#include <unistd.h>
+#else
+#include <unistd.h>
 #endif
 
 static void trim_ws(char *s) {
@@ -22,6 +32,7 @@ static void trim_ws(char *s) {
     }
 }
 
+#if !defined(_WIN32)
 static bool read_first_line(const char *path, char *buf, size_t len) {
     if (!buf || len == 0) {
         return false;
@@ -38,6 +49,7 @@ static bool read_first_line(const char *path, char *buf, size_t len) {
     }
     return ok && buf[0] != '\0';
 }
+#endif
 
 static bool str_contains_ci(const char *haystack, const char *needle) {
     if (!haystack || !needle || !needle[0]) {
@@ -57,6 +69,7 @@ static bool str_contains_ci(const char *haystack, const char *needle) {
     return false;
 }
 
+#if defined(__linux__)
 static bool str_prefix_ci(const char *s, const char *prefix) {
     if (!s || !prefix) {
         return false;
@@ -70,6 +83,7 @@ static bool str_prefix_ci(const char *s, const char *prefix) {
     }
     return true;
 }
+#endif
 
 static void match_vm_string(const char *src, char *out, size_t out_len) {
     static const struct {
@@ -91,7 +105,9 @@ static void match_vm_string(const char *src, char *out, size_t out_len) {
         {"xen", "Xen"},
         {"virtual machine", "Hyper-V/VM"},
         {"hyper-v", "Hyper-V"},
+        {"vrtual", "Hyper-V"},
         {"parallels", "Parallels"},
+        {"prls", "Parallels"},
         {"bhyve", "bhyve"},
         {"google compute engine", "GCE/KVM"},
         {"amazon ec2", "AWS/Nitro"},
@@ -110,6 +126,160 @@ static void match_vm_string(const char *src, char *out, size_t out_len) {
         }
     }
 }
+
+/* ---------------- Windows Firmware (SMBIOS + ACPI) & Registry Helpers ---------------- */
+
+#if defined(_WIN32)
+static const char *smbios_get_string(const uint8_t *str_area, const uint8_t *end, uint8_t index) {
+    if (index == 0 || str_area >= end) {
+        return NULL;
+    }
+    const uint8_t *p = str_area;
+    uint8_t cur = 1;
+    while (p < end && *p != 0) {
+        if (cur == index) {
+            return (const char *)p;
+        }
+        while (p < end && *p != 0) {
+            ++p;
+        }
+        ++p; /* skip NUL */
+        ++cur;
+    }
+    return NULL;
+}
+
+static void win_parse_smbios(hardware_signals_t *hw) {
+    DWORD sz = GetSystemFirmwareTable('RSMB', 0, NULL, 0);
+    if (sz < 8 || sz > 4u * 1024u * 1024u) {
+        return;
+    }
+    uint8_t *buf = (uint8_t *)malloc(sz);
+    if (!buf) {
+        return;
+    }
+    if (GetSystemFirmwareTable('RSMB', 0, buf, sz) != sz) {
+        free(buf);
+        return;
+    }
+    /* RawSMBIOSData header is 8 bytes */
+    const uint8_t *p = buf + 8;
+    const uint8_t *end = buf + sz;
+    while (p + 4 <= end) {
+        uint8_t type = p[0];
+        uint8_t length = p[1];
+        if (length < 4 || p + length > end) {
+            break;
+        }
+        const uint8_t *str_area = p + length;
+        if (type == 0 && length >= 5) {
+            const char *bv = smbios_get_string(str_area, end, p[4]);
+            if (bv && bv[0]) {
+                snprintf(hw->bios_vendor, sizeof(hw->bios_vendor), "%.127s", bv);
+                trim_ws(hw->bios_vendor);
+                match_vm_string(hw->bios_vendor, hw->dmi_vm_match, sizeof(hw->dmi_vm_match));
+            }
+        } else if (type == 1 && length >= 6) {
+            const char *mf = smbios_get_string(str_area, end, p[4]);
+            const char *pn = smbios_get_string(str_area, end, p[5]);
+            if (mf && mf[0]) {
+                snprintf(hw->sys_vendor, sizeof(hw->sys_vendor), "%.127s", mf);
+                trim_ws(hw->sys_vendor);
+                match_vm_string(hw->sys_vendor, hw->dmi_vm_match, sizeof(hw->dmi_vm_match));
+            }
+            if (pn && pn[0]) {
+                snprintf(hw->product_name, sizeof(hw->product_name), "%.127s", pn);
+                trim_ws(hw->product_name);
+                match_vm_string(hw->product_name, hw->dmi_vm_match, sizeof(hw->dmi_vm_match));
+            }
+        } else if (type == 127) {
+            break;
+        }
+
+        /* Advance past string-set terminated by double-NUL */
+        const uint8_t *q = str_area;
+        while (q + 1 < end && !(q[0] == 0 && q[1] == 0)) {
+            ++q;
+        }
+        p = q + 2;
+    }
+    free(buf);
+}
+
+static void win_inspect_acpi(hardware_signals_t *hw) {
+    DWORD sz = EnumSystemFirmwareTables('ACPI', NULL, 0);
+    if (sz >= 4 && sz <= 65536u) {
+        uint32_t *ids = (uint32_t *)malloc(sz);
+        if (ids) {
+            if (EnumSystemFirmwareTables('ACPI', ids, sz) == sz) {
+                size_t count = sz / 4u;
+                hw->acpi_table_count = (int)count;
+                for (size_t i = 0; i < count; ++i) {
+                    char sig[5];
+                    memcpy(sig, &ids[i], 4);
+                    sig[4] = '\0';
+                    if (strcmp(sig, "WAET") == 0) {
+                        hw->acpi_waet_present = true;
+                    }
+                }
+            }
+            free(ids);
+        }
+    }
+
+    /* Inspect FACP (FADT) OEM ID at bytes 10..15 */
+    DWORD fadt_sig = 0;
+    memcpy(&fadt_sig, "FACP", 4);
+    DWORD fsz = GetSystemFirmwareTable('ACPI', fadt_sig, NULL, 0);
+    if (fsz >= 36 && fsz <= 1048576u) {
+        uint8_t *fbuf = (uint8_t *)malloc(fsz);
+        if (fbuf) {
+            if (GetSystemFirmwareTable('ACPI', fadt_sig, fbuf, fsz) == fsz) {
+                char oem[7];
+                memcpy(oem, fbuf + 10, 6);
+                oem[6] = '\0';
+                trim_ws(oem);
+                match_vm_string(oem, hw->acpi_oem_vm_match, sizeof(hw->acpi_oem_vm_match));
+            }
+            free(fbuf);
+        }
+    }
+}
+
+static void win_check_registry(hardware_signals_t *hw, container_signals_t *c) {
+    HKEY hkey = NULL;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+                      "SOFTWARE\\Microsoft\\Virtual Machine\\Guest\\Parameters",
+                      0, KEY_READ, &hkey) == ERROR_SUCCESS) {
+        hw->windows_hv_guest_reg = true;
+        if (strcmp(hw->dmi_vm_match, "none") == 0) {
+            snprintf(hw->dmi_vm_match, sizeof(hw->dmi_vm_match), "Hyper-V");
+        }
+        RegCloseKey(hkey);
+    }
+
+    /* Windows Server / Docker container detection via cexecsvc or ContainerType registry */
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+                      "SYSTEM\\CurrentControlSet\\Services\\cexecsvc",
+                      0, KEY_READ, &hkey) == ERROR_SUCCESS) {
+        c->windows_container_detected = true;
+        snprintf(c->cgroup_hint, sizeof(c->cgroup_hint), "windows_container");
+        RegCloseKey(hkey);
+    } else if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+                             "SYSTEM\\CurrentControlSet\\Control\\Container",
+                             0, KEY_READ, &hkey) == ERROR_SUCCESS) {
+        DWORD ctype = 0, sz = sizeof(ctype);
+        if (RegQueryValueExA(hkey, "ContainerType", NULL, NULL, (LPBYTE)&ctype, &sz) == ERROR_SUCCESS &&
+            ctype != 0) {
+            c->windows_container_detected = true;
+            snprintf(c->cgroup_hint, sizeof(c->cgroup_hint), "windows_container");
+        }
+        RegCloseKey(hkey);
+    }
+}
+#endif
+
+/* ---------------- Linux Helpers ---------------- */
 
 #if defined(__linux__)
 static int count_dir_entries_prefix(const char *dir_path, const char *prefix) {
@@ -133,7 +303,6 @@ static int count_dir_entries_prefix(const char *dir_path, const char *prefix) {
 }
 
 static int parse_cpu_range_count(const char *spec) {
-    /* Parses Linux CPU list syntax like "0-11" or "0,2-3,7" */
     int total = 0;
     const char *p = spec;
     while (*p) {
@@ -160,43 +329,97 @@ static int parse_cpu_range_count(const char *spec) {
     return total;
 }
 
-static void scan_pci_vm_vendors(char *out, size_t out_len) {
+static void match_pci_vendor_id(const char *vbuf, char *out, size_t out_len) {
+    if (strcmp(out, "none") != 0) {
+        return;
+    }
+    if (str_contains_ci(vbuf, "0x1af4")) {
+        snprintf(out, out_len, "RedHat/VirtIO(0x1af4)");
+    } else if (str_contains_ci(vbuf, "0x1b36")) {
+        snprintf(out, out_len, "QEMU(0x1b36)");
+    } else if (str_contains_ci(vbuf, "0x15ad")) {
+        snprintf(out, out_len, "VMware(0x15ad)");
+    } else if (str_contains_ci(vbuf, "0x80ee")) {
+        snprintf(out, out_len, "VirtualBox(0x80ee)");
+    } else if (str_contains_ci(vbuf, "0x1414")) {
+        snprintf(out, out_len, "Hyper-V(0x1414)");
+    } else if (str_contains_ci(vbuf, "0x5853")) {
+        snprintf(out, out_len, "Xen(0x5853)");
+    }
+}
+
+static void scan_pci_topology(hardware_signals_t *hw) {
     DIR *d = opendir("/sys/bus/pci/devices");
     if (!d) {
         return;
     }
+    char seen_vendors[64][16];
+    int seen_count = 0;
+
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         if (ent->d_name[0] == '.') {
             continue;
         }
-        char vpath[320];
-        snprintf(vpath, sizeof(vpath), "/sys/bus/pci/devices/%s/vendor", ent->d_name);
+        ++hw->pci_device_count;
+
+        char path[320];
         char vbuf[32];
-        if (!read_first_line(vpath, vbuf, sizeof(vbuf))) {
-            continue;
+        snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/vendor", ent->d_name);
+        if (read_first_line(path, vbuf, sizeof(vbuf))) {
+            match_pci_vendor_id(vbuf, hw->pci_vm_match, sizeof(hw->pci_vm_match));
+            bool found = false;
+            for (int i = 0; i < seen_count; ++i) {
+                if (strcmp(seen_vendors[i], vbuf) == 0) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && seen_count < 64) {
+                snprintf(seen_vendors[seen_count++], 16, "%.15s", vbuf);
+            }
         }
-        if (str_contains_ci(vbuf, "0x1af4")) {
-            snprintf(out, out_len, "RedHat/VirtIO(0x1af4)");
-            break;
-        } else if (str_contains_ci(vbuf, "0x1b36")) {
-            snprintf(out, out_len, "QEMU(0x1b36)");
-            break;
-        } else if (str_contains_ci(vbuf, "0x15ad")) {
-            snprintf(out, out_len, "VMware(0x15ad)");
-            break;
-        } else if (str_contains_ci(vbuf, "0x80ee")) {
-            snprintf(out, out_len, "VirtualBox(0x80ee)");
-            break;
-        } else if (str_contains_ci(vbuf, "0x1414")) {
-            snprintf(out, out_len, "Hyper-V(0x1414)");
-            break;
-        } else if (str_contains_ci(vbuf, "0x5853")) {
-            snprintf(out, out_len, "Xen(0x5853)");
-            break;
+
+        snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/subsystem_vendor", ent->d_name);
+        if (read_first_line(path, vbuf, sizeof(vbuf))) {
+            match_pci_vendor_id(vbuf, hw->pci_subsys_vm_match, sizeof(hw->pci_subsys_vm_match));
         }
     }
     closedir(d);
+    hw->pci_unique_vendors = seen_count;
+}
+
+static void scan_acpi_tables_linux(hardware_signals_t *hw) {
+    struct stat st;
+    if (stat("/sys/firmware/acpi/tables/WAET", &st) == 0) {
+        hw->acpi_waet_present = true;
+    }
+    hw->acpi_table_count = count_dir_entries_prefix("/sys/firmware/acpi/tables", NULL);
+
+    static const char *tables[] = {
+        "/sys/firmware/acpi/tables/FACP",
+        "/sys/firmware/acpi/tables/APIC",
+        "/sys/firmware/acpi/tables/DSDT"
+    };
+    for (size_t i = 0; i < sizeof(tables) / sizeof(tables[0]); ++i) {
+        FILE *fp = fopen(tables[i], "rb");
+        if (!fp) {
+            continue;
+        }
+        uint8_t hdr[36];
+        size_t n = fread(hdr, 1, sizeof(hdr), fp);
+        fclose(fp);
+        if (n >= 16) {
+            char oem[7];
+            memcpy(oem, hdr + 10, 6);
+            oem[6] = '\0';
+            trim_ws(oem);
+            match_vm_string(oem, hw->acpi_oem_vm_match, sizeof(hw->acpi_oem_vm_match));
+            if (strcmp(hw->acpi_oem_vm_match, "none") != 0) {
+                break;
+            }
+        }
+    }
 }
 
 static void scan_mac_ouis(char *out, size_t out_len) {
@@ -292,11 +515,17 @@ static void collect_hardware_signals(hardware_signals_t *hw, bool cpufreq_availa
     snprintf(hw->clocksource, sizeof(hw->clocksource), "unavailable");
     snprintf(hw->dmi_vm_match, sizeof(hw->dmi_vm_match), "none");
     snprintf(hw->pci_vm_match, sizeof(hw->pci_vm_match), "none");
+    snprintf(hw->pci_subsys_vm_match, sizeof(hw->pci_subsys_vm_match), "none");
     snprintf(hw->mac_oui_match, sizeof(hw->mac_oui_match), "none");
     snprintf(hw->block_vm_match, sizeof(hw->block_vm_match), "none");
+    snprintf(hw->acpi_oem_vm_match, sizeof(hw->acpi_oem_vm_match), "none");
     hw->cpufreq_available = cpufreq_available;
 
-#if defined(__linux__)
+#if defined(_WIN32)
+    snprintf(hw->clocksource, sizeof(hw->clocksource), "qpc");
+    win_parse_smbios(hw);
+    win_inspect_acpi(hw);
+#elif defined(__linux__)
     char tmp[128];
     if (read_first_line("/sys/class/dmi/id/sys_vendor", tmp, sizeof(tmp))) {
         snprintf(hw->sys_vendor, sizeof(hw->sys_vendor), "%s", tmp);
@@ -329,9 +558,12 @@ static void collect_hardware_signals(hardware_signals_t *hw, bool cpufreq_availa
         }
     }
 
+    struct stat st;
+    hw->qemu_fw_cfg_present = (stat("/sys/firmware/qemu_fw_cfg", &st) == 0);
     hw->virtio_device_count = count_dir_entries_prefix("/sys/bus/virtio/devices", "virtio");
     hw->thermal_zone_count = count_dir_entries_prefix("/sys/class/thermal", "thermal_zone");
-    scan_pci_vm_vendors(hw->pci_vm_match, sizeof(hw->pci_vm_match));
+    scan_pci_topology(hw);
+    scan_acpi_tables_linux(hw);
     scan_mac_ouis(hw->mac_oui_match, sizeof(hw->mac_oui_match));
     scan_block_models(hw->block_vm_match, sizeof(hw->block_vm_match));
 #elif defined(__APPLE__)
@@ -346,18 +578,31 @@ static void collect_hardware_signals(hardware_signals_t *hw, bool cpufreq_availa
 #endif
 }
 
-static void collect_container_signals(container_signals_t *c) {
+static void collect_container_signals(container_signals_t *c, hardware_signals_t *hw) {
     memset(c, 0, sizeof(*c));
     snprintf(c->systemd_container, sizeof(c->systemd_container), "none");
     snprintf(c->cgroup_hint, sizeof(c->cgroup_hint), "none");
 
-#if defined(__linux__)
-    /* 1. Linux compile-time initial namespace inode invariants (include/linux/proc_ns.h) */
-    const uint64_t PROC_CGROUP_INIT_INO = 0xEFFFFFFBULL; /* 4026531835 */
-    const uint64_t PROC_PID_INIT_INO    = 0xEFFFFFFCULL; /* 4026531836 */
-    const uint64_t PROC_USER_INIT_INO   = 0xEFFFFFFDULL; /* 4026531837 */
-    const uint64_t PROC_UTS_INIT_INO    = 0xEFFFFFFEULL; /* 4026531838 */
-    const uint64_t PROC_IPC_INIT_INO    = 0xEFFFFFFFULL; /* 4026531839 */
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    c->present_cpu_count = (int)si.dwNumberOfProcessors;
+    DWORD_PTR pmask = 0, smask = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &pmask, &smask)) {
+        int allowed = 0;
+        for (int b = 0; b < (int)(sizeof(DWORD_PTR) * 8); ++b) {
+            if ((pmask & ((DWORD_PTR)1u << b)) != 0) ++allowed;
+        }
+        c->affinity_cpu_count = allowed;
+    }
+    win_check_registry(hw, c);
+#elif defined(__linux__)
+    (void)hw;
+    const uint64_t PROC_CGROUP_INIT_INO = 0xEFFFFFFBULL;
+    const uint64_t PROC_PID_INIT_INO    = 0xEFFFFFFCULL;
+    const uint64_t PROC_USER_INIT_INO   = 0xEFFFFFFDULL;
+    const uint64_t PROC_UTS_INIT_INO    = 0xEFFFFFFEULL;
+    const uint64_t PROC_IPC_INIT_INO    = 0xEFFFFFFFULL;
 
     bool chk = false;
     if ((chk = false, c->pid_ns_non_init = check_ns_non_init("/proc/self/ns/pid", PROC_PID_INIT_INO, &chk)), chk) {
@@ -381,7 +626,6 @@ static void collect_container_signals(container_signals_t *c) {
         if (c->cgroup_ns_non_init) ++c->non_init_ns_count;
     }
 
-    /* 2. User namespace UID mapping (/proc/self/uid_map) */
     FILE *fp = fopen("/proc/self/uid_map", "r");
     if (fp) {
         unsigned long long inside = 0, outside = 0, length = 0;
@@ -395,12 +639,11 @@ static void collect_container_signals(container_signals_t *c) {
         fclose(fp);
     }
 
-    /* 3. Mount topology (/proc/self/mountinfo): lxcfs over /proc/ paths and overlay root */
+    /* Mount topology (/proc/self/mountinfo): lxcfs over /proc/ paths and overlay root */
     fp = fopen("/proc/self/mountinfo", "r");
     if (fp) {
         char line[1024];
         while (fgets(line, sizeof(line), fp)) {
-            /* Format: id parent major:minor root mountpoint opts ... - fstype source superopts */
             char mountpoint[256] = "";
             char *sep = strstr(line, " - ");
             if (!sep) {
@@ -409,7 +652,6 @@ static void collect_container_signals(container_signals_t *c) {
             char fstype[64] = "";
             char source[128] = "";
             sscanf(sep + 3, "%63s %127s", fstype, source);
-            /* Field 5 is mountpoint */
             int f_id = 0, f_par = 0;
             char f_majmin[32] = "", f_root[256] = "";
             if (sscanf(line, "%d %d %31s %255s %255s", &f_id, &f_par, f_majmin, f_root, mountpoint) == 5) {
@@ -426,7 +668,6 @@ static void collect_container_signals(container_signals_t *c) {
         fclose(fp);
     }
 
-    /* 4. Runtime marker files & cgroup path */
     struct stat st;
     c->has_dockerenv = (stat("/.dockerenv", &st) == 0);
     c->has_containerenv = (stat("/run/.containerenv", &st) == 0);
@@ -463,7 +704,6 @@ static void collect_container_signals(container_signals_t *c) {
         fclose(fp);
     }
 
-    /* 5. CPU present vs allowed affinity (catches cgroup cpuset confinement) */
     if (read_first_line("/sys/devices/system/cpu/present", tmp, sizeof(tmp))) {
         c->present_cpu_count = parse_cpu_range_count(tmp);
     }
@@ -483,7 +723,6 @@ static void collect_container_signals(container_signals_t *c) {
         c->cpuset_restricted = true;
     }
 
-    /* 6. Seccomp filter mode from /proc/self/status */
     fp = fopen("/proc/self/status", "r");
     if (fp) {
         char line[256];
@@ -498,6 +737,8 @@ static void collect_container_signals(container_signals_t *c) {
         }
         fclose(fp);
     }
+#else
+    (void)hw;
 #endif
 }
 
@@ -505,5 +746,5 @@ void env_collect_signals(env_signals_t *out, bool cpufreq_available) {
     memset(out, 0, sizeof(*out));
     platform_query_arch_info(&out->arch);
     collect_hardware_signals(&out->hw, cpufreq_available);
-    collect_container_signals(&out->container);
+    collect_container_signals(&out->container, &out->hw);
 }
