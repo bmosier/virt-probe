@@ -193,7 +193,7 @@ static void emit_json(
 ) {
     fprintf(fp, "{\n");
     fprintf(fp, "  \"metadata\": {\n");
-    fprintf(fp, "    \"benchmark_version\": "); json_write_escaped(fp, TIMING_BENCH_VERSION); fprintf(fp, ",\n");
+    fprintf(fp, "    \"benchmark_version\": "); json_write_escaped(fp, VIRT_PROBE_VERSION); fprintf(fp, ",\n");
     fprintf(fp, "    \"timestamp_iso\": "); json_write_escaped(fp, timestamp_iso); fprintf(fp, ",\n");
     fprintf(fp, "    \"label\": "); json_write_escaped(fp, opts->label); fprintf(fp, ",\n");
     fprintf(fp, "    \"trial\": %d,\n", opts->trial);

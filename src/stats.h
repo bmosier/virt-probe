@@ -1,5 +1,5 @@
-#ifndef TIMING_BENCH_STATS_H
-#define TIMING_BENCH_STATS_H
+#ifndef VIRT_PROBE_STATS_H
+#define VIRT_PROBE_STATS_H
 
 #include "env_probes.h"
 
@@ -88,4 +88,4 @@ heuristic_result_t heuristic_evaluate(
 
 detection_verdict_t detection_evaluate(const detection_inputs_t *in);
 
-#endif /* TIMING_BENCH_STATS_H */
+#endif /* VIRT_PROBE_STATS_H */

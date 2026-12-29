@@ -19,8 +19,8 @@ CFLAGS_DEBUG := -O0 -g3 -fsanitize=address,undefined $(BASE_CFLAGS) $(OS_CFLAGS)
 SRCS := src/main.c src/platform.c src/env_probes.c src/probes.c src/stats.c src/sha256.c
 HDRS := src/platform.h src/env_probes.h src/probes.h src/stats.h src/sha256.h
 
-TARGET       := timing_bench
-TARGET_DEBUG := timing_bench_debug
+TARGET       := virt-probe
+TARGET_DEBUG := virt-probe_debug
 TEST_BIN     := test_stats_runner
 
 .PHONY: all debug static test clean

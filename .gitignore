@@ -1,8 +1,11 @@
-timing_bench
-timing_bench_debug
-timing_bench_static
+virt-probe
+virt-probe_debug
+virt-probe_static
+virt-probe.exe
 test_stats_runner
+test_stats_runner.exe
 *.o
+*.obj
 *.csv
 *.json
 results/

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 plot_ecdf.py — Render empirical cumulative distribution functions (ECDFs)
-comparing raw per-sample CSV telemetry emitted by timing_bench across
+comparing raw per-sample CSV telemetry emitted by virt-probe across
 Bare Metal, LXC/Container, and KVM/QEMU VM environments.
 
 Example:
@@ -38,7 +38,7 @@ def load_probe_deltas(csv_path: Path, probe: str) -> np.ndarray:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Plot comparative ECDFs from timing_bench CSV logs."
+        description="Plot comparative ECDFs from virt-probe CSV logs."
     )
     parser.add_argument(
         "--input",

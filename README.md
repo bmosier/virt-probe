@@ -1,4 +1,4 @@
-# timing-bench
+# virt-probe
 
 Zero-dependency C11 **guest-side virtualization & container detection** and **low-level timing characterization** utility for **Linux**, **macOS**, and **Windows**.
 
@@ -8,7 +8,7 @@ Determines from inside a running guest whether it is executing on **bare metal**
 
 ## Four-Plane Detection Architecture
 
-Single-signal detectors are brittle: unthrottled containers execute `cpuid` natively just like bare metal, while hardened VMs can mask CPUID (`kvm=off`, `-hypervisor`) or spoof DMI/SMBIOS strings. `timing-bench` fuses **four independent planes** across **two orthogonal axes** (`vm_confidence` × `container_confidence`):
+Single-signal detectors are brittle: unthrottled containers execute `cpuid` natively just like bare metal, while hardened VMs can mask CPUID (`kvm=off`, `-hypervisor`) or spoof DMI/SMBIOS strings. `virt-probe` fuses **four independent planes** across **two orthogonal axes** (`vm_confidence` × `container_confidence`):
 
 | Plane | Signals Collected (Non-Root / Non-Admin, Zero External Deps) | What It Catches |
 | --- | --- | --- |
@@ -51,18 +51,18 @@ make static   # Optional Linux static binary
 
 ### Windows (MSVC Developer Command Prompt)
 ```cmd
-cl /O2 /W4 /std:c11 /D_CRT_SECURE_NO_WARNINGS src\main.c src\platform.c src\env_probes.c src\probes.c src\stats.c src\sha256.c /Fe:timing_bench.exe advapi32.lib
+cl /O2 /W4 /std:c11 /D_CRT_SECURE_NO_WARNINGS src\main.c src\platform.c src\env_probes.c src\probes.c src\stats.c src\sha256.c /Fe:virt-probe.exe advapi32.lib
 ```
 
 ### Windows (MinGW-w64 GCC)
 ```bash
-gcc -O2 -std=c11 -Wall -Wextra -Wpedantic src/main.c src/platform.c src/env_probes.c src/probes.c src/stats.c src/sha256.c -o timing_bench.exe -lm -ladvapi32
+gcc -O2 -std=c11 -Wall -Wextra -Wpedantic src/main.c src/platform.c src/env_probes.c src/probes.c src/stats.c src/sha256.c -o virt-probe.exe -lm -ladvapi32
 ```
 
 ## Usage
 
 ```bash
-./timing_bench \
+./virt-probe \
   --samples 10000 \
   --warmup 2000 \
   --window 5 \

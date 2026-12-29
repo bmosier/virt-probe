@@ -1,11 +1,11 @@
-#ifndef TIMING_BENCH_PLATFORM_H
-#define TIMING_BENCH_PLATFORM_H
+#ifndef VIRT_PROBE_PLATFORM_H
+#define VIRT_PROBE_PLATFORM_H
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#define TIMING_BENCH_VERSION "3.0.0"
+#define VIRT_PROBE_VERSION "3.0.0"
 
 typedef struct {
     char os_name[64];
@@ -87,4 +87,4 @@ void platform_utc_iso8601(char *buf, size_t len);
 /* Calibrate effective cycle counter ticks per nanosecond over duration_ms. */
 double platform_calibrate_cycles_per_ns(uint32_t duration_ms);
 
-#endif /* TIMING_BENCH_PLATFORM_H */
+#endif /* VIRT_PROBE_PLATFORM_H */

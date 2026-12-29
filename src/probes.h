@@ -1,5 +1,5 @@
-#ifndef TIMING_BENCH_PROBES_H
-#define TIMING_BENCH_PROBES_H
+#ifndef VIRT_PROBE_PROBES_H
+#define VIRT_PROBE_PROBES_H
 
 #include "stats.h"
 
@@ -77,4 +77,4 @@ int run_probe_e(const probe_config_t *cfg, probe_e_result_t *out);
 int run_probe_f(const probe_config_t *cfg, const probe_a_result_t *pa,
                 const probe_b_result_t *pb, probe_f_result_t *out);
 
-#endif /* TIMING_BENCH_PROBES_H */
+#endif /* VIRT_PROBE_PROBES_H */

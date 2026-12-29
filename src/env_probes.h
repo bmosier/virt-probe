@@ -1,5 +1,5 @@
-#ifndef TIMING_BENCH_ENV_PROBES_H
-#define TIMING_BENCH_ENV_PROBES_H
+#ifndef VIRT_PROBE_ENV_PROBES_H
+#define VIRT_PROBE_ENV_PROBES_H
 
 #include "platform.h"
 
@@ -72,4 +72,4 @@ typedef struct {
  */
 void env_collect_signals(env_signals_t *out, bool cpufreq_available);
 
-#endif /* TIMING_BENCH_ENV_PROBES_H */
+#endif /* VIRT_PROBE_ENV_PROBES_H */
