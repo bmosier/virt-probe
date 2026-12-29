@@ -17,9 +17,9 @@ static int approx_eq(double a, double b, double eps) {
 static void init_clean_env(env_signals_t *env) {
     memset(env, 0, sizeof(*env));
     snprintf(env->arch.hypervisor_vendor, sizeof(env->arch.hypervisor_vendor), "none");
-    snprintf(env->hw.sys_vendor, sizeof(env->hw.sys_vendor), "Intel(R) Client Systems");
-    snprintf(env->hw.product_name, sizeof(env->hw.product_name), "NUC");
-    snprintf(env->hw.bios_vendor, sizeof(env->hw.bios_vendor), "Intel Corp.");
+    snprintf(env->hw.sys_vendor, sizeof(env->hw.sys_vendor), "Generic Hardware");
+    snprintf(env->hw.product_name, sizeof(env->hw.product_name), "Workstation");
+    snprintf(env->hw.bios_vendor, sizeof(env->hw.bios_vendor), "Generic BIOS");
     snprintf(env->hw.clocksource, sizeof(env->hw.clocksource), "tsc");
     snprintf(env->hw.dmi_vm_match, sizeof(env->hw.dmi_vm_match), "none");
     snprintf(env->hw.pci_vm_match, sizeof(env->hw.pci_vm_match), "none");
