@@ -144,6 +144,16 @@ static void test_multiplane_quadrants_and_anomalies(void) {
     assert(v_nested.vm_confidence >= 0.85);
     assert(v_nested.container_confidence >= 0.85);
 
+    /* 4b. Privileged marker-free nested container inside VM (3 non-init ns: pid+uts+ipc) */
+    env.container.non_init_ns_count = 3;
+    env.container.pid_ns_non_init = true;
+    env.container.has_dockerenv = false;
+    env.container.root_is_overlay = false;
+    detection_verdict_t v_priv_nested = detection_evaluate(&in);
+    assert(strcmp(v_priv_nested.classification, "container_in_vm") == 0);
+    assert(v_priv_nested.container_confidence >= 0.60);
+    assert(v_priv_nested.anomaly_hidden_container_markers == true);
+
     /* 5. Stealth/hardened VM (CPUID HV bit masked + DMI stripped, caught via VM-exit timing!) */
     init_clean_env(&env);
     env.arch.hypervisor_present_bit = false;

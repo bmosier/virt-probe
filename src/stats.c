@@ -293,6 +293,8 @@ detection_verdict_t detection_evaluate(const detection_inputs_t *in) {
         const container_signals_t *c = &in->env->container;
         if (c->non_init_ns_count >= 4) {
             cont += 0.70;
+        } else if (c->non_init_ns_count >= 3 && c->pid_ns_non_init) {
+            cont += 0.65;
         } else if (c->non_init_ns_count >= 2) {
             cont += 0.50;
         } else if (c->pid_ns_non_init) {
@@ -346,7 +348,9 @@ detection_verdict_t detection_evaluate(const detection_inputs_t *in) {
         }
 
         /* Cross-layer contradiction / anomaly flags */
-        if (s_trap >= 0.70 && in->env->arch.cpuid_supported && !in->env->arch.hypervisor_present_bit) {
+        if (s_trap >= 0.70 && in->env->arch.cpuid_supported &&
+            (!in->env->arch.hypervisor_present_bit ||
+             strcmp(in->env->arch.hypervisor_vendor, "none") == 0)) {
             v.anomaly_masked_hypervisor_cpuid = true;
             if (strcmp(v.detected_hypervisor, "none") == 0) {
                 snprintf(v.detected_hypervisor, sizeof(v.detected_hypervisor), "masked_hypervisor");
